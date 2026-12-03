@@ -4,21 +4,22 @@ pd2_rectifier.py - watch a folder for Techimp .pd2 files and rectify them.
 
 For every new .pd2 file that lands in the watch folder, the programme:
 
-  1. Picks the reference waveform for the file's bay from its name
-     (B1_083.pd2 -> gis_B1_waveform.txt, B2.069.pd2 -> gis_B2_waveform.txt ...).
-  2. Finds the pulses whose shape matches the reference, upright or inverted
-     (normalised cross-correlation >= 0.70 over 0.8-3.2 us, +/-60 ns shift).
-  3. Reconstructs the supply frequency from the times between those pulses (Ti).
-     If Ti is too uncertain (fewer than 4 matches or bootstrap sd > 0.01 Hz)
-     and the instrument locked to the sync, the locked-sync frequency is used.
-  4. Finds where the sync was free-running, where it lost lock and where it
+  1. Finds the PD pulses: pulses whose FIRST SHARP SPIKE matches the spike of the
+     general reference waveform (B1_083), upright or inverted, and which are
+     followed by a SMALLER, ISOLATED SPIKE at any delay (the reflection). Pulses
+     whose main spike rings on (oscillation instead of settling) are rejected.
+     File names and numbers play no part.
+  2. Reconstructs the supply frequency from the times between those pulses (Ti).
+     If Ti is too uncertain (fewer than 4 PD or bootstrap sd > 0.01 Hz) and the
+     instrument locked to the sync, the locked-sync frequency is used.
+  3. Finds where the sync was free-running, where it lost lock and where it
      relocked, from the instrument's own phase column.
-  5. Recomputes every pulse phase as 360 * f * t + phi0, with phi0 taken from
+  4. Recomputes every pulse phase as 360 * f * t + phi0, with phi0 taken from
      the file's own locked segment. If the file never locked, the drift of the
      free-running reference is removed and its mean position is kept
      (absolute phase is then unknown).
-  6. Writes, into the output folder:
-        <name>_PD_extracted.pd2     matching pulses only, corrected phase
+  5. Writes, into the output folder:
+        <name>_PD_extracted.pd2     PD pulses only, corrected phase
         <name>_sync_corrected.pd2   every pulse, corrected phase
         <name>_analysis.png         diagnostic figure (if matplotlib is installed)
      and appends one line per file to rectifier_log.csv.
@@ -32,16 +33,11 @@ Usage
     PD2Rectifier.exe                         opens the application window
     PD2Rectifier.exe --watch IN --out OUT    runs without a window (logs to OUT/rectifier.log)
     PD2Rectifier.exe ... --once              process what is there, then exit
+    PD2Rectifier.exe ... --ref FILE          use another reference waveform (optional)
 
-The sensor name is the letters+digits at the start of the file name (B1_083 -> B1,
-Y2.062 -> Y2). Files with no reference for their sensor are still sync-corrected;
-PD extraction needs a reference, and they are redone automatically once one is added.
-
-References: B1, B2 and B3 are built in. For another sensor put gis_<NAME>_waveform.txt
-(two tab-separated columns, time and amplitude, one header line, 500 samples at
-10 ns) in a "references" folder next to the .exe, or choose an extra references
-folder in the window (--refs on the command line). A file there overrides the
-built-in one of the same name.
+The reference waveform (gis_B1_waveform.txt, from B1_083) is built in. Only its
+first spike is used. Another reference can be chosen in the window or with --ref
+(two columns, time and amplitude, one header line, 500 samples at 10 ns).
 
 From source: Python 3.8+, numpy, matplotlib (optional, figures), tkinter (window).
 """
@@ -62,10 +58,24 @@ import numpy as np
 # ----------------------------------------------------------------------------
 # Rules (same as the manual analysis)
 # ----------------------------------------------------------------------------
-NCC_THRESHOLD = 0.70        # shape-match threshold (absolute correlation)
-NCC_WINDOW = (80, 320)      # samples compared (0.8-3.2 us)
-NCC_MAX_SHIFT = 6           # +/- samples (60 ns)
-MIN_PD_FOR_TI = 4           # minimum matched pulses to try Ti
+# PD recognition: first sharp spike + smaller isolated spike after it (any delay)
+MAIN_PRE, MAIN_POST = 5, 16     # main-spike template: reference peak -50 ns .. +150 ns
+CORE_PRE, CORE_POST = 3, 7      # spike-core template for the second spike: -30 .. +60 ns
+TRIGGER_SAMPLE = 100            # instrument trigger position (1 us pre-trigger)
+MAIN_SEARCH = 6                 # main peak searched within +/- 60 ns of the trigger
+MAIN_NCC_MIN = 0.85             # main spike shape match (|correlation|)
+MAIN_SNR_MIN = 8.0              # main spike above noise (high-passed, x noise rms)
+SEC_MIN_DELAY = 30              # second spike at least 0.3 us after the main spike
+SEC_NCC_MIN = 0.60              # second spike must be a sharp spike (either polarity)
+SEC_SNR_MIN = 3.0               # second spike above noise
+SEC_RATIO = (0.10, 1.00)        # second spike height relative to the main spike
+SEC_QUIET = (20, 6, 0.5)        # isolated: max over 200..60 ns before it <= 0.5 x its height
+RING_WINDOW = (15, 60)          # 0.15-0.6 us after the main spike
+RING_MAX = 0.13                 # ringing rms there <= 0.13 x main spike (PD settles, noise rings)
+HP_SAMPLES = 15                 # high-pass: remove a 150 ns moving average
+NOISE_WINDOW = (5, 85)          # pre-trigger samples used for the noise level
+MIN_PD_FOR_TI = 4               # minimum PD pulses to try Ti
+METHOD_TAG = "|m2"              # stored with processed files; older results are redone
 TI_MAX_SD_HZ = 0.01         # Ti accepted if bootstrap sd <= this (when a lock exists)
 SEARCH_HALF_BAND_HZ = 0.5   # Ti search band around the instrument's own frequency
 JUMP_DEG = 12.0             # phase step between consecutive pulses = sync disturbance
@@ -164,24 +174,80 @@ def load_reference(path):
     ref = np.array(rows, np.float32)
     if len(ref) != SAMPLES:
         raise PD2Error("reference %s has %d samples, expected %d" % (path, len(ref), SAMPLES))
-    if len(ref) < NCC_WINDOW[1] + NCC_MAX_SHIFT:
-        raise PD2Error("reference %s has only %d samples" % (path, len(ref)))
+    pk = int(np.argmax(np.abs(ref)))
+    if pk < MAIN_PRE or pk + MAIN_POST > len(ref):
+        raise PD2Error("reference %s: its main spike is too close to the edge" % path)
     return ref
 
 
-def shape_match(w, ref):
-    a, b = NCC_WINDOW
-    r = ref[a:b] - ref[a:b].mean()
-    r = r / np.linalg.norm(r)
-    best = np.zeros(len(w))
-    for s in range(-NCC_MAX_SHIFT, NCC_MAX_SHIFT + 1):
-        x = w[:, a + s:b + s].astype(np.float64)
-        x = x - x.mean(1, keepdims=True)
-        x /= np.linalg.norm(x, axis=1, keepdims=True) + 1e-12
-        c = x @ r
-        upd = np.abs(c) > np.abs(best)
-        best[upd] = c[upd]
-    return best
+def _highpass(x):
+    k = HP_SAMPLES
+    c = np.cumsum(np.pad(x, ((0, 0), (k // 2 + 1, k // 2)), mode="edge"), axis=1)
+    return x - ((c[:, k:] - c[:, :-k]) / k)[:, :x.shape[1]]
+
+
+def _unit(v):
+    v = np.asarray(v, np.float64)
+    v = v - v.mean()
+    return v / (np.linalg.norm(v) + 1e-12)
+
+
+def detect_pd(w, ref, chunk=2000):
+    """PD recognition on every pulse. Returns a dict of per-pulse arrays."""
+    from numpy.lib.stride_tricks import sliding_window_view as swv
+    pk = int(np.argmax(np.abs(ref)))
+    main_t = _unit(ref[pk - MAIN_PRE:pk + MAIN_POST])
+    core_t = _unit(ref[pk - CORE_PRE:pk + CORE_POST])
+    n, L = w.shape
+    out = dict(main_ncc=np.zeros(n), pos=np.zeros(n, int), main_snr=np.zeros(n), sec_snr=np.zeros(n),
+               sec_ratio=np.zeros(n), sec_delay=np.full(n, np.nan), ring=np.zeros(n))
+    q_lo, q_hi, q_frac = SEC_QUIET
+    idx = np.arange(L)
+    for i0 in range(0, n, chunk):
+        x = w[i0:i0 + chunk].astype(np.float64)
+        m = len(x)
+        r = np.arange(m)
+        best = np.zeros(m)
+        pos = np.full(m, TRIGGER_SAMPLE)
+        for p in range(TRIGGER_SAMPLE - MAIN_SEARCH, TRIGGER_SAMPLE + MAIN_SEARCH + 1):
+            seg = x[:, p - MAIN_PRE:p + MAIN_POST]
+            seg = seg - seg.mean(1, keepdims=True)
+            c = (seg @ main_t) / (np.linalg.norm(seg, axis=1) + 1e-12)
+            u = np.abs(c) > np.abs(best)
+            best[u] = c[u]
+            pos[u] = p
+        h = _highpass(x)
+        a = np.abs(h)
+        noise = h[:, NOISE_WINDOW[0]:NOISE_WINDOW[1]].std(1) + 1e-12
+        main_amp = a[r, pos] + 1e-12
+        # ringing just after the main spike
+        ri = np.clip(pos[:, None] + np.arange(*RING_WINDOW)[None, :], 0, L - 1)
+        ring = np.sqrt((h[r[:, None], ri] ** 2).mean(1)) / main_amp
+        # second spike: sharp, isolated (quiet before it), smaller, anywhere after the main spike
+        nlen = CORE_PRE + CORE_POST
+        v = swv(h, nlen, axis=1)
+        vm = v - v.mean(2, keepdims=True)
+        nc = np.zeros((m, L))
+        nc[:, CORE_PRE:CORE_PRE + v.shape[1]] = (vm @ core_t) / (np.linalg.norm(vm, axis=2) + 1e-12)
+        quiet_max = swv(np.pad(a, ((0, 0), (q_lo, 0))), q_lo - q_hi + 1, axis=1).max(2)[:, :L]
+        local = a >= np.maximum(np.roll(a, 1, 1), np.roll(a, -1, 1))
+        ok = ((idx[None, :] >= pos[:, None] + SEC_MIN_DELAY) & (idx[None, :] < L - CORE_POST)
+              & (quiet_max <= q_frac * a) & local & (np.abs(nc) >= SEC_NCC_MIN))
+        score = np.where(ok, a, 0.0)
+        j = np.argmax(score, 1)
+        sec = score[r, j]
+        sl = slice(i0, i0 + m)
+        out["main_ncc"][sl] = best
+        out["pos"][sl] = pos
+        out["main_snr"][sl] = main_amp / noise
+        out["sec_snr"][sl] = sec / noise
+        out["sec_ratio"][sl] = sec / main_amp
+        out["sec_delay"][sl] = np.where(sec > 0, (j - pos) * 0.01, np.nan)
+        out["ring"][sl] = ring
+    out["is_pd"] = ((np.abs(out["main_ncc"]) >= MAIN_NCC_MIN) & (out["main_snr"] >= MAIN_SNR_MIN)
+                    & (out["sec_snr"] >= SEC_SNR_MIN) & (out["sec_ratio"] >= SEC_RATIO[0])
+                    & (out["sec_ratio"] <= SEC_RATIO[1]) & (out["ring"] <= RING_MAX))
+    return out
 
 
 def coherence(freqs, tt, flip):
@@ -273,15 +339,12 @@ def analyse(d, ref):
     if n == 0:
         res["notes"].append("no pulses in file")
         return res
-    if ref is None:          # no reference for this sensor: sync rectification only
-        c = np.zeros(n)
-        res["notes"].append("no reference waveform - sync corrected only, no PD extraction")
-    else:
-        c = shape_match(w, ref)
-    sel = np.where(np.abs(c) >= NCC_THRESHOLD)[0]
-    flip = (c[sel] < 0).astype(float)
+    det = detect_pd(w, ref)
+    c = det["main_ncc"]
+    sel = np.where(det["is_pd"])[0]
+    flip = (c[sel] < 0).astype(float)        # inverted main spike = opposite polarity
     peak = np.where(w.max(1) > -w.min(1), w.max(1), w.min(1))
-    res.update(ncc=c, sel=sel, peak=peak)
+    res.update(ncc=c, sel=sel, peak=peak, det=det)
 
     f_instr = instrument_frequency(ph, t, d["sync_f"])
     f_ti = sd_ti = coh_ti = None
@@ -347,7 +410,7 @@ def analyse(d, ref):
                resid=r, lock_dev=dev, n_pos=len(pos_idx), n_neg=len(neg_idx),
                cl_pos=circ_mean(phase[pos_idx]) if len(pos_idx) else None,
                cl_neg=circ_mean(phase[neg_idx]) if len(neg_idx) else None,
-               n_borderline=int(((np.abs(c) >= 0.6) & (np.abs(c) < NCC_THRESHOLD)).sum()))
+               sec_delay_us=float(np.nanmedian(det["sec_delay"][sel])) if len(sel) else None)
     return res
 
 
@@ -416,26 +479,13 @@ def make_figure(path, name, d, res, ref):
 # ----------------------------------------------------------------------------
 # File handling
 # ----------------------------------------------------------------------------
-# Sensor / bay key = the letters+digits at the start of the name: B1_083 -> B1, Y2.062 -> Y2, R3-101 -> R3
-BAY_RE = re.compile(r"^([A-Za-z]+\d+)")
-BAY_RE_ANY = re.compile(r"([A-Za-z]+\d+)")
+DEFAULT_REFERENCE = "gis_B1_waveform.txt"   # general reference (B1_083); only its first spike is used
 
 
-def bay_of(name):
-    m = BAY_RE.match(name) or BAY_RE_ANY.search(name)
-    return m.group(1).upper() if m else None
-
-
-def find_reference(bay, ref_dirs):
-    fname = "gis_%s_waveform.txt" % bay
-    for r in ref_dirs:
-        if r and os.path.exists(os.path.join(r, fname)):
-            return os.path.join(r, fname)
-    return None
-LOG_FIELDS = ["processed_at", "file", "bay", "reference", "pulses", "status", "frequency_hz", "frequency_source",
+LOG_FIELDS = ["processed_at", "file", "reference", "pulses", "status", "frequency_hz", "frequency_source",
               "ti_frequency_hz", "ti_sd_hz", "locked_sync_hz", "sync_lost_windows_s", "phase_mode",
               "phi0_deg", "max_dev_from_lock_deg", "extracted", "extracted_pos", "extracted_neg",
-              "pos_cluster_deg", "neg_cluster_deg", "borderline_0.60_0.70", "original_sync_field", "notes"]
+              "pos_cluster_deg", "neg_cluster_deg", "second_spike_delay_us", "original_sync_field", "notes"]
 
 
 def fmt(v, nd=4):
@@ -446,26 +496,18 @@ def fmt(v, nd=4):
     return str(v)
 
 
-def process_file(src, out_dir, ref_dir, make_fig=True):
+def process_file(src, out_dir, ref_path, make_fig=True):
     base = os.path.basename(src)
     name = os.path.splitext(base)[0]
     row = dict(processed_at=datetime.now().isoformat(timespec="seconds"), file=base)
-    bay = bay_of(name)
-    ref_dirs = [ref_dir] if isinstance(ref_dir, str) else list(ref_dir)
-    ref_path = find_reference(bay, ref_dirs) if bay else None
-    ref = load_reference(ref_path) if ref_path else None
+    ref = load_reference(ref_path)
     d = read_pd2(src)
     res = analyse(d, ref)
-    if ref is None:
-        res["notes"].insert(0, "add gis_%s_waveform.txt to the references folder to extract PD; the file is then "
-                               "processed again automatically" % bay if bay else
-                               "no sensor name (e.g. Y1, B2) at the start of the file name")
-    row.update(bay=bay or "", reference=os.path.basename(ref_path) if ref_path else "none", pulses=d["n"],
-               original_sync_field=fmt(float(d["sync_f"]), 6))
-    row["_state"] = "" if ref is not None else "|noref:%s" % (bay or "")
+    row.update(reference=os.path.basename(ref_path), pulses=d["n"], original_sync_field=fmt(float(d["sync_f"]), 6))
+    row["_state"] = METHOD_TAG
     if d["n"] == 0 or res.get("f") is None:
         row.update(status="skipped", notes="; ".join(res["notes"]))
-        row["_state"] = "|skipped"
+        row["_state"] = METHOD_TAG + "|skipped"
         return row
     written = []
     if len(res["sel"]):
@@ -473,7 +515,7 @@ def process_file(src, out_dir, ref_dir, make_fig=True):
         write_pd2(p, d, res["sel"], res["phase"], res["f"])
         written.append(p)
     else:
-        res["notes"].append("no pulses match the reference - no extracted file")
+        res["notes"].append("no PD pulses found - no extracted file")
     p = os.path.join(out_dir, name + "_sync_corrected.pd2")
     write_pd2(p, d, np.arange(d["n"]), res["phase"], res["f"])
     written.append(p)
@@ -487,13 +529,13 @@ def process_file(src, out_dir, ref_dir, make_fig=True):
                 plt.close("all")
             except Exception:
                 pass
-    row.update(status="ok" if ref is not None else "sync corrected only", frequency_hz=fmt(res["f"]), frequency_source=res["f_src"],
+    row.update(status="ok", frequency_hz=fmt(res["f"]), frequency_source=res["f_src"],
                ti_frequency_hz=fmt(res["f_ti"]), ti_sd_hz=fmt(res["sd_ti"]), locked_sync_hz=fmt(res["f_lock"]),
                sync_lost_windows_s=" ".join("%.3f-%.3f" % w for w in res["losses"]),
                phase_mode=res["mode"], phi0_deg=fmt(res["phi0"], 1), max_dev_from_lock_deg=fmt(res["lock_dev"], 1),
                extracted=len(res["sel"]), extracted_pos=res["n_pos"], extracted_neg=res["n_neg"],
                pos_cluster_deg=fmt(res["cl_pos"], 0), neg_cluster_deg=fmt(res["cl_neg"], 0),
-               **{"borderline_0.60_0.70": res["n_borderline"]}, notes="; ".join(res["notes"]))
+               second_spike_delay_us=fmt(res["sec_delay_us"], 2), notes="; ".join(res["notes"]))
     return row
 
 
@@ -525,21 +567,18 @@ def save_state(out_dir, state):
 FAILED = {}   # files that failed in this run (retried after a restart or when they change)
 
 
-def already_done(e, sig, state, out_dir, ref_dirs):
+def already_done(e, sig, state, out_dir):
+    """Processed before with this method and its output is still there."""
     v = state.get(e)
-    if not v or not v.startswith(sig):
-        return False
-    tag = v[len(sig):]
-    if tag == "|skipped":
+    if v == sig + METHOD_TAG + "|skipped":
         return True
-    if tag.startswith("|noref:"):
-        bay = tag[len("|noref:"):]
-        return not (bay and find_reference(bay, ref_dirs))   # redo once a reference appears
+    if v != sig + METHOD_TAG:
+        return False          # new, changed, or done with an older method -> (re)process
     name = os.path.splitext(e)[0]
     return os.path.exists(os.path.join(out_dir, name + "_sync_corrected.pd2"))
 
 
-def scan(watch, out_dir, ref_dir, state, pending, make_fig, settle_s):
+def scan(watch, out_dir, ref_path, state, pending, make_fig, settle_s):
     """One pass over the watch folder. A file is processed once its size and
     modification time have not changed for settle_s seconds."""
     now = time.time()
@@ -555,8 +594,7 @@ def scan(watch, out_dir, ref_dir, state, pending, make_fig, settle_s):
         except OSError:
             continue
         sig = "%d:%d" % (st.st_size, int(st.st_mtime))
-        ref_dirs = [ref_dir] if isinstance(ref_dir, str) else list(ref_dir)
-        if already_done(e, sig, state, out_dir, ref_dirs) or FAILED.get(e) == sig:
+        if already_done(e, sig, state, out_dir) or FAILED.get(e) == sig:
             continue
         first_seen = pending.get(e)
         if first_seen is None or first_seen[0] != sig:
@@ -567,13 +605,13 @@ def scan(watch, out_dir, ref_dir, state, pending, make_fig, settle_s):
             continue
         try:
             log.info("processing %s", e)
-            row = process_file(src, out_dir, ref_dir, make_fig)
-            log.info("  %s: %s pulses, f=%s Hz (%s), extracted %s, %s", e, row.get("pulses"),
-                     row.get("frequency_hz", "-"), row.get("frequency_source", "-"), row.get("extracted", 0),
-                     row.get("phase_mode", row.get("notes", "")))
-            if row.get("reference") == "none":
-                log.info("  %s: no reference for sensor %s - sync corrected only. Add gis_%s_waveform.txt to "
-                         "the references folder to extract PD.", e, row.get("bay") or "?", row.get("bay") or "<name>")
+            row = process_file(src, out_dir, ref_path, make_fig)
+            if row.get("status") == "skipped":
+                log.info("  %s: skipped (%s)", e, row.get("notes", ""))
+            else:
+                log.info("  %s: %s pulses, PD found %s (+%s / -%s), f=%s Hz (%s), %s", e, row.get("pulses"),
+                         row.get("extracted", 0), row.get("extracted_pos", 0), row.get("extracted_neg", 0),
+                         row.get("frequency_hz", "-"), row.get("frequency_source", "-"), row.get("phase_mode", ""))
         except PD2Error as err:
             if "still copying" in str(err):
                 pending[e] = (sig, now)
@@ -607,14 +645,17 @@ def app_dir():
     return os.path.dirname(sys.executable if FROZEN else os.path.abspath(__file__))
 
 
-def reference_dirs(extra=None):
-    """User references (next to the app, or given) first, then the built-in ones."""
-    dirs = []
-    if extra:
-        dirs.append(extra)
-    dirs.append(os.path.join(app_dir(), "references"))
-    dirs.append(os.path.join(getattr(sys, "_MEIPASS", app_dir()), "references"))
-    return dirs
+def reference_file(user_ref=None):
+    """The reference waveform to use: the user's file if given and present, else the built-in one."""
+    if user_ref and os.path.isfile(user_ref):
+        return user_ref
+    if user_ref:
+        log.warning("reference %s not found - using the built-in reference", user_ref)
+    for d in (os.path.join(getattr(sys, "_MEIPASS", app_dir()), "references"), os.path.join(app_dir(), "references")):
+        p = os.path.join(d, DEFAULT_REFERENCE)
+        if os.path.isfile(p):
+            return p
+    raise PD2Error("built-in reference %s is missing" % DEFAULT_REFERENCE)
 
 
 def settings_path():
@@ -655,7 +696,7 @@ def setup_logging(out_dir, extra_handler=None):
         log.addHandler(h)
 
 
-def watch_loop(watch, out_dir, ref_dirs, stop_event, make_fig=True, interval=5.0, settle=3.0,
+def watch_loop(watch, out_dir, ref_path, stop_event, make_fig=True, interval=5.0, settle=3.0,
                reprocess=False, once=False):
     """Run until stop_event is set (or one pass if once=True)."""
     import threading  # noqa: F401  (stop_event is a threading.Event)
@@ -665,12 +706,17 @@ def watch_loop(watch, out_dir, ref_dirs, stop_event, make_fig=True, interval=5.0
         return 2
     state = {} if reprocess else load_state(out_dir)
     pending = {}
-    log.info("watching %s -> %s", watch, out_dir)
+    try:
+        load_reference(ref_path)
+    except Exception as err:
+        log.error("cannot use reference %s: %s", ref_path, err)
+        return 2
+    log.info("watching %s -> %s (reference: %s)", watch, out_dir, os.path.basename(ref_path))
     if once:
-        scan(watch, out_dir, ref_dirs, state, pending, make_fig, 0)
+        scan(watch, out_dir, ref_path, state, pending, make_fig, 0)
         return 0
     while not stop_event.is_set():
-        scan(watch, out_dir, ref_dirs, state, pending, make_fig, settle)
+        scan(watch, out_dir, ref_path, state, pending, make_fig, settle)
         stop_event.wait(interval)
     log.info("stopped")
     return 0
@@ -682,8 +728,7 @@ def main(argv=None):
                                              "Run without arguments to open the application window.")
     ap.add_argument("--watch", required=True, help="folder where new .pd2 files arrive")
     ap.add_argument("--out", required=True, help="folder for rectified files (created if missing)")
-    ap.add_argument("--refs", default=None, help="extra folder with gis_<BAY>_waveform.txt references "
-                                                 "(built-in B1/B2/B3 are always available)")
+    ap.add_argument("--ref", default=None, help="reference waveform file (default: built-in B1_083 reference)")
     ap.add_argument("--once", action="store_true", help="process the files present now, then exit")
     ap.add_argument("--interval", type=float, default=5.0, help="seconds between folder scans (default 5)")
     ap.add_argument("--settle", type=float, default=3.0,
@@ -695,7 +740,7 @@ def main(argv=None):
     setup_logging(a.out)
     stop = threading.Event()
     try:
-        return watch_loop(a.watch, a.out, reference_dirs(a.refs), stop, not a.no_figures, a.interval,
+        return watch_loop(a.watch, a.out, reference_file(a.ref), stop, not a.no_figures, a.interval,
                           a.settle, a.reprocess, a.once)
     except KeyboardInterrupt:
         stop.set()
@@ -727,7 +772,7 @@ def gui(selftest=False):
 
     watch_var = tk.StringVar(value=settings.get("watch", ""))
     out_var = tk.StringVar(value=settings.get("out", ""))
-    refs_var = tk.StringVar(value=settings.get("refs", ""))
+    ref_var = tk.StringVar(value=settings.get("ref", ""))
     fig_var = tk.BooleanVar(value=settings.get("figures", True))
     auto_var = tk.BooleanVar(value=settings.get("autostart", False))
     status_var = tk.StringVar(value="Stopped")
@@ -736,13 +781,17 @@ def gui(selftest=False):
     frm = tk.Frame(root, padx=10, pady=8)
     frm.pack(fill="x")
 
-    def folder_row(r, label, var, hint):
+    def folder_row(r, label, var, hint, pick_file=False):
         tk.Label(frm, text=label, anchor="w", width=18).grid(row=r, column=0, sticky="w", pady=3)
         e = tk.Entry(frm, textvariable=var)
         e.grid(row=r, column=1, sticky="ew", padx=4)
 
         def browse():
-            d = filedialog.askdirectory(title=hint, initialdir=var.get() or os.path.expanduser("~"))
+            start_dir = var.get() if var.get() and os.path.isdir(var.get()) else os.path.expanduser("~")
+            if pick_file:
+                d = filedialog.askopenfilename(title=hint, filetypes=[("Waveform text", "*.txt"), ("All files", "*.*")])
+            else:
+                d = filedialog.askdirectory(title=hint, initialdir=start_dir)
             if d:
                 var.set(os.path.normpath(d))
         tk.Button(frm, text="Browse…", command=browse, width=10).grid(row=r, column=2)
@@ -750,10 +799,10 @@ def gui(selftest=False):
 
     folder_row(0, "Incoming folder", watch_var, "Folder where new .pd2 files arrive")
     folder_row(1, "Output folder", out_var, "Folder for rectified files")
-    folder_row(2, "Extra references", refs_var, "Optional folder with gis_<BAY>_waveform.txt files")
+    folder_row(2, "Reference waveform", ref_var, "Optional reference waveform (.txt)", pick_file=True)
     frm.columnconfigure(1, weight=1)
-    tk.Label(frm, text="(optional – B1, B2 and B3 references are built in)", fg="#666", anchor="w").grid(
-        row=3, column=1, sticky="w", padx=4)
+    tk.Label(frm, text="(optional – leave empty to use the built-in B1_083 reference; file names do not matter)",
+             fg="#666", anchor="w").grid(row=3, column=1, sticky="w", padx=4)
 
     bar = tk.Frame(root, padx=10)
     bar.pack(fill="x")
@@ -794,7 +843,7 @@ def gui(selftest=False):
         status_var.set("Watching…" if on else "Stopped")
 
     def start():
-        w, o, r = watch_var.get().strip(), out_var.get().strip(), refs_var.get().strip()
+        w, o, r = watch_var.get().strip(), out_var.get().strip(), ref_var.get().strip()
         if not w or not os.path.isdir(w):
             messagebox.showerror(APP_NAME, "Choose an existing incoming folder.")
             return
@@ -804,16 +853,26 @@ def gui(selftest=False):
         if os.path.abspath(w) == os.path.abspath(o):
             messagebox.showerror(APP_NAME, "The incoming and output folders must be different.")
             return
+        if r and not os.path.isfile(r):
+            messagebox.showerror(APP_NAME, "The reference waveform file was not found:\n%s\n\n"
+                                           "Clear the field to use the built-in reference." % r)
+            return
+        try:
+            ref_path = reference_file(r or None)
+            load_reference(ref_path)
+        except Exception as err:
+            messagebox.showerror(APP_NAME, "Cannot use the reference waveform:\n%s" % err)
+            return
         try:
             os.makedirs(o, exist_ok=True)
         except OSError as err:
             messagebox.showerror(APP_NAME, "Cannot create the output folder:\n%s" % err)
             return
-        save_settings(dict(watch=w, out=o, refs=r, figures=bool(fig_var.get()), autostart=bool(auto_var.get())))
+        save_settings(dict(watch=w, out=o, ref=r, figures=bool(fig_var.get()), autostart=bool(auto_var.get())))
         h = QueueHandler()
         setup_logging(o, h)
         stop = threading.Event()
-        th = threading.Thread(target=watch_loop, args=(w, o, reference_dirs(r or None), stop, bool(fig_var.get())),
+        th = threading.Thread(target=watch_loop, args=(w, o, ref_path, stop, bool(fig_var.get())),
                               daemon=True)
         worker.update(thread=th, stop=stop)
         th.start()
@@ -837,7 +896,7 @@ def gui(selftest=False):
     def on_close():
         if worker["stop"] is not None:
             worker["stop"].set()
-        save_settings(dict(watch=watch_var.get(), out=out_var.get(), refs=refs_var.get(),
+        save_settings(dict(watch=watch_var.get(), out=out_var.get(), ref=ref_var.get(),
                            figures=bool(fig_var.get()), autostart=bool(auto_var.get())))
         root.destroy()
 
