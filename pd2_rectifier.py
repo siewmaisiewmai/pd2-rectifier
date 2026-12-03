@@ -6,8 +6,9 @@ For every new .pd2 file that lands in the watch folder, the programme:
 
   1. Finds the PD pulses: pulses whose FIRST SHARP SPIKE matches the spike of the
      general reference waveform (B1_083), upright or inverted, and which are
-     followed by a SMALLER, ISOLATED SPIKE at any delay (the reflection). Pulses
-     whose main spike rings on (oscillation instead of settling) are rejected.
+     followed by a SMALLER SPIKE that stands out from its surroundings, at any
+     delay. Pulses that ring on after the main spike (apart from that second
+     spike) are rejected as interference.
      File names and numbers play no part.
   2. Reconstructs the supply frequency from the times between those pulses (Ti).
      If Ti is too uncertain (fewer than 4 PD or bootstrap sd > 0.01 Hz) and the
@@ -63,19 +64,24 @@ MAIN_PRE, MAIN_POST = 5, 16     # main-spike template: reference peak -50 ns .. 
 CORE_PRE, CORE_POST = 3, 7      # spike-core template for the second spike: -30 .. +60 ns
 TRIGGER_SAMPLE = 100            # instrument trigger position (1 us pre-trigger)
 MAIN_SEARCH = 6                 # main peak searched within +/- 60 ns of the trigger
-MAIN_NCC_MIN = 0.85             # main spike shape match (|correlation|)
+MAIN_NCC_MIN = 0.80             # main spike shape match (|correlation|)
 MAIN_SNR_MIN = 8.0              # main spike above noise (high-passed, x noise rms)
 SEC_MIN_DELAY = 30              # second spike at least 0.3 us after the main spike
 SEC_NCC_MIN = 0.60              # second spike must be a sharp spike (either polarity)
 SEC_SNR_MIN = 3.0               # second spike above noise
 SEC_RATIO = (0.10, 1.00)        # second spike height relative to the main spike
-SEC_QUIET = (20, 6, 0.5)        # isolated: max over 200..60 ns before it <= 0.5 x its height
-RING_WINDOW = (15, 60)          # 0.15-0.6 us after the main spike
-RING_MAX = 0.13                 # ringing rms there <= 0.13 x main spike (PD settles, noise rings)
+SEC_STANDOUT = 1.2              # second spike >= 1.2 x anything between it and the main spike and
+                                # anything in the 1 us after it (a distinct spike, not a ringing cycle)
+SEC_BODY = (6, 8)               # samples before/after the second spike that belong to the spike itself
+SEC_AFTER = 100                 # look 1 us past the second spike
+MAIN_SETTLE = 15                # first 150 ns after the main peak belong to the main spike
+RING_WINDOW = (15, 60)          # 0.15-0.6 us after the main spike ...
+RING_MAX = 0.13                 # ... rms there (second spike excluded) <= 0.13 x main spike:
+                                # PD settles between its spikes, interference rings on
 HP_SAMPLES = 15                 # high-pass: remove a 150 ns moving average
 NOISE_WINDOW = (5, 85)          # pre-trigger samples used for the noise level
 MIN_PD_FOR_TI = 4               # minimum PD pulses to try Ti
-METHOD_TAG = "|m2"              # stored with processed files; older results are redone
+METHOD_TAG = "|m3"              # stored with processed files; older results are redone
 TI_MAX_SD_HZ = 0.01         # Ti accepted if bootstrap sd <= this (when a lock exists)
 SEARCH_HALF_BAND_HZ = 0.5   # Ti search band around the instrument's own frequency
 JUMP_DEG = 12.0             # phase step between consecutive pulses = sync disturbance
@@ -200,9 +206,9 @@ def detect_pd(w, ref, chunk=2000):
     core_t = _unit(ref[pk - CORE_PRE:pk + CORE_POST])
     n, L = w.shape
     out = dict(main_ncc=np.zeros(n), pos=np.zeros(n, int), main_snr=np.zeros(n), sec_snr=np.zeros(n),
-               sec_ratio=np.zeros(n), sec_delay=np.full(n, np.nan), ring=np.zeros(n))
-    q_lo, q_hi, q_frac = SEC_QUIET
+               sec_ratio=np.zeros(n), sec_standout=np.zeros(n), sec_delay=np.full(n, np.nan), ring=np.zeros(n))
     idx = np.arange(L)
+    b_pre, b_post = SEC_BODY
     for i0 in range(0, n, chunk):
         x = w[i0:i0 + chunk].astype(np.float64)
         m = len(x)
@@ -220,33 +226,45 @@ def detect_pd(w, ref, chunk=2000):
         a = np.abs(h)
         noise = h[:, NOISE_WINDOW[0]:NOISE_WINDOW[1]].std(1) + 1e-12
         main_amp = a[r, pos] + 1e-12
-        # ringing just after the main spike
-        ri = np.clip(pos[:, None] + np.arange(*RING_WINDOW)[None, :], 0, L - 1)
-        ring = np.sqrt((h[r[:, None], ri] ** 2).mean(1)) / main_amp
-        # second spike: sharp, isolated (quiet before it), smaller, anywhere after the main spike
+        # sharp-spike shape at every position (either polarity)
         nlen = CORE_PRE + CORE_POST
         v = swv(h, nlen, axis=1)
         vm = v - v.mean(2, keepdims=True)
         nc = np.zeros((m, L))
         nc[:, CORE_PRE:CORE_PRE + v.shape[1]] = (vm @ core_t) / (np.linalg.norm(vm, axis=2) + 1e-12)
-        quiet_max = swv(np.pad(a, ((0, 0), (q_lo, 0))), q_lo - q_hi + 1, axis=1).max(2)[:, :L]
+        # largest excursion between the settled main spike and each position (before its body) ...
+        masked = np.where(idx[None, :] >= pos[:, None] + MAIN_SETTLE, a, 0.0)
+        pref = np.maximum.accumulate(masked, axis=1)
+        before = np.zeros((m, L))
+        before[:, b_pre:] = pref[:, :L - b_pre]
+        # ... and in the 1 us after it (after its body)
+        ap = np.pad(a, ((0, 0), (0, SEC_AFTER + 1)))
+        after = swv(ap, SEC_AFTER - b_post + 1, axis=1).max(2)[:, b_post:b_post + L]
+        standout = a / np.maximum(np.maximum(before, after), 3.0 * noise[:, None])
         local = a >= np.maximum(np.roll(a, 1, 1), np.roll(a, -1, 1))
-        ok = ((idx[None, :] >= pos[:, None] + SEC_MIN_DELAY) & (idx[None, :] < L - CORE_POST)
-              & (quiet_max <= q_frac * a) & local & (np.abs(nc) >= SEC_NCC_MIN))
-        score = np.where(ok, a, 0.0)
+        ok = ((idx[None, :] >= pos[:, None] + SEC_MIN_DELAY) & (idx[None, :] < L - b_post)
+              & local & (np.abs(nc) >= SEC_NCC_MIN))
+        score = np.where(ok, standout, 0.0)
         j = np.argmax(score, 1)
-        sec = score[r, j]
+        sec = np.where(score[r, j] > 0, a[r, j], 0.0)
+        # ringing after the main spike, the second spike's own body left out
+        ri = np.clip(pos[:, None] + np.arange(*RING_WINDOW)[None, :], 0, L - 1)
+        keep = ~((ri >= j[:, None] - 8) & (ri <= j[:, None] + 10))
+        hv = h[r[:, None], ri]
+        ring = np.sqrt((hv ** 2 * keep).sum(1) / np.maximum(keep.sum(1), 1)) / main_amp
         sl = slice(i0, i0 + m)
         out["main_ncc"][sl] = best
         out["pos"][sl] = pos
         out["main_snr"][sl] = main_amp / noise
         out["sec_snr"][sl] = sec / noise
         out["sec_ratio"][sl] = sec / main_amp
+        out["sec_standout"][sl] = score[r, j]
         out["sec_delay"][sl] = np.where(sec > 0, (j - pos) * 0.01, np.nan)
         out["ring"][sl] = ring
     out["is_pd"] = ((np.abs(out["main_ncc"]) >= MAIN_NCC_MIN) & (out["main_snr"] >= MAIN_SNR_MIN)
                     & (out["sec_snr"] >= SEC_SNR_MIN) & (out["sec_ratio"] >= SEC_RATIO[0])
-                    & (out["sec_ratio"] <= SEC_RATIO[1]) & (out["ring"] <= RING_MAX))
+                    & (out["sec_ratio"] <= SEC_RATIO[1]) & (out["sec_standout"] >= SEC_STANDOUT)
+                    & (out["ring"] <= RING_MAX))
     return out
 
 

@@ -29,9 +29,11 @@ PD RECOGNITION
   One general reference is built in: the B1_083 PD waveform. A pulse counts as PD when:
     - its FIRST SHARP SPIKE has the shape of the reference spike (upright or
       inverted = either polarity), clearly above the noise, and
-    - it is followed by a SMALLER, ISOLATED SPIKE (the reflection) - rising out of
-      a quiet stretch - at ANY distance after the main spike, and
-    - the main spike settles instead of ringing on (ringing = interference).
+    - it is followed by a SMALLER SPIKE that stands out: taller than anything
+      between it and the main spike and than anything in the 1 us after it -
+      at ANY distance (0.3 us or more) after the main spike, and
+    - apart from that second spike, the main spike settles instead of ringing on
+      (continuous ringing = interference).
   The log reports the typical distance found between the two spikes per file.
   To use a different reference waveform, choose its .txt file in the window
   (500 samples at 10 ns, two columns: time and amplitude). Only its main spike
