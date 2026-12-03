@@ -33,7 +33,11 @@ Usage
     PD2Rectifier.exe --watch IN --out OUT    runs without a window (logs to OUT/rectifier.log)
     PD2Rectifier.exe ... --once              process what is there, then exit
 
-References: B1, B2 and B3 are built in. For another bay put gis_<BAY>_waveform.txt
+The sensor name is the letters+digits at the start of the file name (B1_083 -> B1,
+Y2.062 -> Y2). Files with no reference for their sensor are still sync-corrected;
+PD extraction needs a reference, and they are redone automatically once one is added.
+
+References: B1, B2 and B3 are built in. For another sensor put gis_<NAME>_waveform.txt
 (two tab-separated columns, time and amplitude, one header line, 500 samples at
 10 ns) in a "references" folder next to the .exe, or choose an extra references
 folder in the window (--refs on the command line). A file there overrides the
@@ -269,7 +273,11 @@ def analyse(d, ref):
     if n == 0:
         res["notes"].append("no pulses in file")
         return res
-    c = shape_match(w, ref)
+    if ref is None:          # no reference for this sensor: sync rectification only
+        c = np.zeros(n)
+        res["notes"].append("no reference waveform - sync corrected only, no PD extraction")
+    else:
+        c = shape_match(w, ref)
     sel = np.where(np.abs(c) >= NCC_THRESHOLD)[0]
     flip = (c[sel] < 0).astype(float)
     peak = np.where(w.max(1) > -w.min(1), w.max(1), w.min(1))
@@ -382,18 +390,23 @@ def make_figure(path, name, d, res, ref):
     a.set_xlabel("corrected phase [deg]")
     a.set_ylabel("peak [mV]")
     a.set_title("%s corrected PRPD (%s)" % (name, res["mode"]), fontsize=9)
-    a.legend(fontsize=7)
+    if a.get_legend_handles_labels()[1]:
+        a.legend(fontsize=7)
     a = ax[2]
     x = np.arange(SAMPLES) * 0.01
     for i in p:
         a.plot(x, w[i] * 1e3, color="#d62728", lw=.4, alpha=.4)
     for i in q:
         a.plot(x, w[i] * 1e3, color="#1f77b4", lw=.4, alpha=.4)
-    a.plot(x, ref * 1e3, "k", lw=1.1, label="reference")
+    if ref is not None:
+        a.plot(x, ref * 1e3, "k", lw=1.1, label="reference")
+    else:
+        a.text(0.5, 0.5, "no reference waveform for this sensor", ha="center", transform=a.transAxes)
     a.set_xlabel("time [us]")
     a.set_ylabel("mV")
     a.set_title("%s extracted waveforms" % name, fontsize=9)
-    a.legend(fontsize=7)
+    if a.get_legend_handles_labels()[1]:
+        a.legend(fontsize=7)
     plt.tight_layout()
     plt.savefig(path, dpi=90)
     plt.close(fig)
@@ -403,7 +416,22 @@ def make_figure(path, name, d, res, ref):
 # ----------------------------------------------------------------------------
 # File handling
 # ----------------------------------------------------------------------------
-BAY_RE = re.compile(r"(B\d+)", re.IGNORECASE)
+# Sensor / bay key = the letters+digits at the start of the name: B1_083 -> B1, Y2.062 -> Y2, R3-101 -> R3
+BAY_RE = re.compile(r"^([A-Za-z]+\d+)")
+BAY_RE_ANY = re.compile(r"([A-Za-z]+\d+)")
+
+
+def bay_of(name):
+    m = BAY_RE.match(name) or BAY_RE_ANY.search(name)
+    return m.group(1).upper() if m else None
+
+
+def find_reference(bay, ref_dirs):
+    fname = "gis_%s_waveform.txt" % bay
+    for r in ref_dirs:
+        if r and os.path.exists(os.path.join(r, fname)):
+            return os.path.join(r, fname)
+    return None
 LOG_FIELDS = ["processed_at", "file", "bay", "reference", "pulses", "status", "frequency_hz", "frequency_source",
               "ti_frequency_hz", "ti_sd_hz", "locked_sync_hz", "sync_lost_windows_s", "phase_mode",
               "phi0_deg", "max_dev_from_lock_deg", "extracted", "extracted_pos", "extracted_neg",
@@ -422,22 +450,22 @@ def process_file(src, out_dir, ref_dir, make_fig=True):
     base = os.path.basename(src)
     name = os.path.splitext(base)[0]
     row = dict(processed_at=datetime.now().isoformat(timespec="seconds"), file=base)
-    m = BAY_RE.search(name)
-    if not m:
-        raise PD2Error("cannot tell the bay from the file name (expected e.g. B1_083.pd2)")
-    bay = m.group(1).upper()
+    bay = bay_of(name)
     ref_dirs = [ref_dir] if isinstance(ref_dir, str) else list(ref_dir)
-    fname = "gis_%s_waveform.txt" % bay
-    ref_path = next((os.path.join(r, fname) for r in ref_dirs if r and os.path.exists(os.path.join(r, fname))), None)
-    if ref_path is None:
-        raise PD2Error("no reference waveform for %s (add %s to the references folder)" % (bay, fname))
-    ref = load_reference(ref_path)
+    ref_path = find_reference(bay, ref_dirs) if bay else None
+    ref = load_reference(ref_path) if ref_path else None
     d = read_pd2(src)
     res = analyse(d, ref)
-    row.update(bay=bay, reference=os.path.basename(ref_path), pulses=d["n"],
+    if ref is None:
+        res["notes"].insert(0, "add gis_%s_waveform.txt to the references folder to extract PD; the file is then "
+                               "processed again automatically" % bay if bay else
+                               "no sensor name (e.g. Y1, B2) at the start of the file name")
+    row.update(bay=bay or "", reference=os.path.basename(ref_path) if ref_path else "none", pulses=d["n"],
                original_sync_field=fmt(float(d["sync_f"]), 6))
+    row["_state"] = "" if ref is not None else "|noref:%s" % (bay or "")
     if d["n"] == 0 or res.get("f") is None:
         row.update(status="skipped", notes="; ".join(res["notes"]))
+        row["_state"] = "|skipped"
         return row
     written = []
     if len(res["sel"]):
@@ -459,7 +487,7 @@ def process_file(src, out_dir, ref_dir, make_fig=True):
                 plt.close("all")
             except Exception:
                 pass
-    row.update(status="ok", frequency_hz=fmt(res["f"]), frequency_source=res["f_src"],
+    row.update(status="ok" if ref is not None else "sync corrected only", frequency_hz=fmt(res["f"]), frequency_source=res["f_src"],
                ti_frequency_hz=fmt(res["f_ti"]), ti_sd_hz=fmt(res["sd_ti"]), locked_sync_hz=fmt(res["f_lock"]),
                sync_lost_windows_s=" ".join("%.3f-%.3f" % w for w in res["losses"]),
                phase_mode=res["mode"], phi0_deg=fmt(res["phi0"], 1), max_dev_from_lock_deg=fmt(res["lock_dev"], 1),
@@ -494,6 +522,23 @@ def save_state(out_dir, state):
     os.replace(tmp, p)
 
 
+FAILED = {}   # files that failed in this run (retried after a restart or when they change)
+
+
+def already_done(e, sig, state, out_dir, ref_dirs):
+    v = state.get(e)
+    if not v or not v.startswith(sig):
+        return False
+    tag = v[len(sig):]
+    if tag == "|skipped":
+        return True
+    if tag.startswith("|noref:"):
+        bay = tag[len("|noref:"):]
+        return not (bay and find_reference(bay, ref_dirs))   # redo once a reference appears
+    name = os.path.splitext(e)[0]
+    return os.path.exists(os.path.join(out_dir, name + "_sync_corrected.pd2"))
+
+
 def scan(watch, out_dir, ref_dir, state, pending, make_fig, settle_s):
     """One pass over the watch folder. A file is processed once its size and
     modification time have not changed for settle_s seconds."""
@@ -510,7 +555,8 @@ def scan(watch, out_dir, ref_dir, state, pending, make_fig, settle_s):
         except OSError:
             continue
         sig = "%d:%d" % (st.st_size, int(st.st_mtime))
-        if state.get(e) == sig:
+        ref_dirs = [ref_dir] if isinstance(ref_dir, str) else list(ref_dir)
+        if already_done(e, sig, state, out_dir, ref_dirs) or FAILED.get(e) == sig:
             continue
         first_seen = pending.get(e)
         if first_seen is None or first_seen[0] != sig:
@@ -525,6 +571,9 @@ def scan(watch, out_dir, ref_dir, state, pending, make_fig, settle_s):
             log.info("  %s: %s pulses, f=%s Hz (%s), extracted %s, %s", e, row.get("pulses"),
                      row.get("frequency_hz", "-"), row.get("frequency_source", "-"), row.get("extracted", 0),
                      row.get("phase_mode", row.get("notes", "")))
+            if row.get("reference") == "none":
+                log.info("  %s: no reference for sensor %s - sync corrected only. Add gis_%s_waveform.txt to "
+                         "the references folder to extract PD.", e, row.get("bay") or "?", row.get("bay") or "<name>")
         except PD2Error as err:
             if "still copying" in str(err):
                 pending[e] = (sig, now)
@@ -537,8 +586,12 @@ def scan(watch, out_dir, ref_dir, state, pending, make_fig, settle_s):
             row = dict(processed_at=datetime.now().isoformat(timespec="seconds"), file=e, status="error",
                        notes=repr(err))
         append_log(out_dir, row)
-        state[e] = sig
         pending.pop(e, None)
+        if row.get("status") == "error":
+            FAILED[e] = sig          # not remembered: retried after a restart
+            continue
+        FAILED.pop(e, None)
+        state[e] = sig + row.get("_state", "")
         save_state(out_dir, state)
 
 

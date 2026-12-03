@@ -25,11 +25,16 @@ OUTPUT (per input file)
   rectifier.log               running log, including any errors
 
 REFERENCES
-  The bay is read from the file name (B1_083.pd2, B2.069.pd2 -> B1, B2).
-  B1, B2 and B3 references are built in. For a new bay, put
-  gis_<BAY>_waveform.txt (500 samples at 10 ns, exported like the others) in the
-  "references" folder next to PD2Rectifier.exe, or choose an extra references
-  folder in the window. A file there overrides the built-in one.
+  The sensor name is the letters+digits at the start of the file name
+  (B1_083.pd2 -> B1, Y2.062.pd2 -> Y2). B1, B2 and B3 references are built in.
+  For any other sensor, put gis_<NAME>_waveform.txt (e.g. gis_Y1_waveform.txt;
+  500 samples at 10 ns, exported like the others) in the "references" folder
+  next to PD2Rectifier.exe, or choose an extra references folder in the window.
+  A file there overrides the built-in one.
+
+  A file whose sensor has no reference is still sync-corrected (frequency from
+  its own locked sync), but no PD is extracted; the log says which reference to
+  add. Once you add it, the file is processed again automatically.
 
 RULES (same as the manual analysis; each file uses only its own data)
   - Shape match to the bay reference, upright or inverted, correlation >= 0.70.
