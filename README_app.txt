@@ -25,19 +25,27 @@ OUTPUT (per input file)
   rectifier.log               running log, including any errors
 
 PD RECOGNITION
-  File names and numbers do not matter, and no reference is needed per file.
-  One general reference is built in: the B1_083 PD waveform. A pulse counts as PD when:
-    - its FIRST SHARP SPIKE has the shape of the reference spike (upright or
-      inverted = either polarity), clearly above the noise, and
-    - it is followed by a SMALLER SPIKE that stands out: taller than anything
-      between it and the main spike and than anything in the 1 us after it -
-      at ANY distance (0.3 us or more) after the main spike, and
+  File names and numbers do not matter. Four reference waveforms are built in:
+  B1_083 (gis_B1_waveform), TF_B1, TF_B2 and TF_B3. A pulse, upright or inverted
+  (either polarity), counts as PD when EITHER test passes:
+
+  A) Spike pair - the emphasis:
+    - its FIRST SHARP SPIKE has the shape of a reference spike, clearly above the
+      noise, and
+    - it is followed by a SMALLER SPIKE (in the main spike's polarity, no taller
+      than the main spike) that stands out: taller than anything between it and
+      the main spike and than anything in the 1 us after it - at ANY distance
+      (0.3 us or more) after the main spike, and
     - apart from that second spike, the main spike settles instead of ringing on
-      (continuous ringing = interference).
-  The log reports the typical distance found between the two spikes per file.
-  To use a different reference waveform, choose its .txt file in the window
-  (500 samples at 10 ns, two columns: time and amplitude). Only its main spike
-  is used.
+      (continuous ringing = interference). On a noisy background the settling is
+      judged against the pre-trigger noise, for clear spike pairs only.
+  B) Reference match - the 0.8-3.2 us waveform matches one of the reference
+     waveforms (correlation >= 0.70).
+
+  The log reports how many PD each test found and the typical distance between
+  the two spikes. To add reference waveforms, put their .txt files (500 samples at
+  10 ns, two columns: time and amplitude) in a folder and choose it as "Extra
+  references" in the window.
 
 RULES FOR THE PHASE CORRECTION (each file uses only its own data)
   - Frequency from the times between PD pulses (Ti); if Ti is too uncertain
@@ -48,6 +56,8 @@ RULES FOR THE PHASE CORRECTION (each file uses only its own data)
     locked get their drift removed; their absolute phase is unknown (flagged).
   - Waveforms and time stamps are unchanged; every output is read back and checked.
   - Files processed by an older version are redone automatically with this method.
+  - If the sync stayed locked for the whole record, the phase changes only by the
+    small difference between the Ti frequency and the instrument's (a few degrees).
 
 FIRST START
   - Windows SmartScreen may say "Windows protected your PC" because the program is
@@ -56,4 +66,4 @@ FIRST START
   - Start-up takes a few seconds while the program unpacks itself.
 
 COMMAND LINE (optional, no window)
-  PD2Rectifier.exe --watch C:\in --out C:\out [--once] [--ref C:\my_reference.txt] [--no-figures]
+  PD2Rectifier.exe --watch C:\in --out C:\out [--once] [--refs C:\my_references] [--no-figures]
