@@ -1,0 +1,6 @@
+release/
+dist/
+build/
+selfcheck_out/
+*.spec
+__pycache__/

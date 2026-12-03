@@ -1,0 +1,30 @@
+HOW TO TURN THIS FOLDER INTO PD2Rectifier.exe
+=============================================
+The .exe has to be built once on Windows. Afterwards it runs on any Windows PC
+with no Python. Choose ONE of the two routes.
+
+ROUTE A - GitHub builds it for you (no Python anywhere)
+  1. Sign in at github.com (a free account is fine).
+  2. Create a new PRIVATE repository (+ -> New repository), e.g. "pd2-rectifier".
+  3. On the empty repository page click "uploading an existing file" and drag in
+     everything from this folder EXCEPT the .github folder:
+     pd2_rectifier.py, references\, tests\, README_app.txt, build_exe.bat, this file.
+     Click "Commit changes".
+  4. Add the build recipe: "Add file" -> "Create new file", type the name
+        .github/workflows/build-windows.yml
+     paste the contents of .github\workflows\build-windows.yml from this folder,
+     and click "Commit changes".
+  5. Open the "Actions" tab. The "Build Windows app" run starts by itself (about
+     3-5 minutes). A green tick means the .exe was built and passed its self-check
+     on the sample file tests\B1_086.pd2.
+  6. Click the run, scroll to "Artifacts", download "PD2Rectifier-windows" (a zip
+     containing PD2Rectifier.exe, README.txt and references\). Unzip it on any PC.
+  Every later change you commit rebuilds the .exe automatically.
+
+ROUTE B - build on one Windows PC that has Python 3.9+ (e.g. an IT or lab PC)
+  1. Copy this folder to that PC.
+  2. Double-click build_exe.bat (needs internet to fetch the build tools).
+  3. The finished app is in the "release" folder - copy it to any PC.
+
+tests\B1_086.pd2 is one of your files, used only for the build self-check. Keep the
+repository private, or replace it with another .pd2 file.
