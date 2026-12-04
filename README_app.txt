@@ -5,12 +5,18 @@ No Python or installation needed. Copy this folder anywhere (e.g. C:\PD2Rectifie
 and double-click PD2Rectifier.exe.
 
 USING IT
-  1. Incoming folder - where new .pd2 files arrive.
-  2. Output folder   - where the rectified files go (must be a different folder).
+  1. Incoming folder 1 - where new .pd2 files arrive.
+     Output folder 1   - where its rectified files go.
+  2. Optional second pair: Incoming folder 2 -> Output folder 2. Leave both empty
+     to watch only folder 1. Files from incoming folder 1 always go to output
+     folder 1, and files from incoming folder 2 to output folder 2.
+     All four folders must be different.
   3. Press "Start watching". Each new .pd2 file is processed once it has finished
-     copying; progress shows in the window. Files already in the incoming folder
-     are processed too. The incoming folder is never modified.
+     copying; progress shows in the window, with lines marked [1] or [2] for the
+     pair. Files already in the incoming folders are processed too. The incoming
+     folders are never modified.
   4. "Stop" pauses watching. Files already processed are not done again.
+     "Open output 1" / "Open output 2" open the output folders.
 
   The folders and options are remembered. Tick "Start watching when opened" and
   put a shortcut to PD2Rectifier.exe in the Startup folder (Win+R, type
@@ -20,6 +26,7 @@ OUTPUT (per input file)
   <name>_PD_extracted.pd2     PD pulses only, corrected phase
   <name>_sync_corrected.pd2   every pulse, corrected phase
   <name>_analysis.png         sync timeline, corrected PRPD, extracted waveforms
+  Each output folder gets its own:
   rectifier_log.csv           one line per file: frequency and its source, sync-loss
                               windows, anchoring, counts, cluster phases, notes
   rectifier.log               running log, including any errors
@@ -66,4 +73,5 @@ FIRST START
   - Start-up takes a few seconds while the program unpacks itself.
 
 COMMAND LINE (optional, no window)
-  PD2Rectifier.exe --watch C:\in --out C:\out [--once] [--refs C:\my_references] [--no-figures]
+  PD2Rectifier.exe --watch C:\in --out C:\out [--watch2 C:\in2 --out2 C:\out2]
+                   [--once] [--refs C:\my_references] [--no-figures]

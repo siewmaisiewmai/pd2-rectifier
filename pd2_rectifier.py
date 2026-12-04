@@ -34,6 +34,7 @@ Usage
 -----
     PD2Rectifier.exe                         opens the application window
     PD2Rectifier.exe --watch IN --out OUT    runs without a window (logs to OUT/rectifier.log)
+    PD2Rectifier.exe ... --watch2 IN2 --out2 OUT2   also watch a second folder
     PD2Rectifier.exe ... --once              process what is there, then exit
     PD2Rectifier.exe ... --refs FOLDER       add extra reference waveforms (optional)
 
@@ -679,7 +680,7 @@ def scan(watch, out_dir, ref_path, state, pending, make_fig, settle_s):
         except OSError:
             continue
         sig = "%d:%d" % (st.st_size, int(st.st_mtime))
-        if already_done(e, sig, state, out_dir) or FAILED.get(e) == sig:
+        if already_done(e, sig, state, out_dir) or FAILED.get(src) == sig:
             continue
         first_seen = pending.get(e)
         if first_seen is None or first_seen[0] != sig:
@@ -713,9 +714,9 @@ def scan(watch, out_dir, ref_path, state, pending, make_fig, settle_s):
         append_log(out_dir, row)
         pending.pop(e, None)
         if row.get("status") == "error":
-            FAILED[e] = sig          # not remembered: retried after a restart
+            FAILED[src] = sig        # not remembered: retried after a restart
             continue
-        FAILED.pop(e, None)
+        FAILED.pop(src, None)
         state[e] = sig + row.get("_state", "")
         save_state(out_dir, state)
 
@@ -777,14 +778,46 @@ def save_settings(s):
         pass
 
 
-def setup_logging(out_dir, extra_handler=None):
+_CURRENT_PAIR = {"idx": None}        # which incoming->output pair is being worked on (for the logs)
+
+
+class _PairTag(logging.Filter):
+    """Tags each log record with the pair being processed ([1], [2])."""
+    def filter(self, record):
+        k = _CURRENT_PAIR["idx"]
+        record.pair_idx = k
+        record.pair = "" if k is None else "[%d] " % (k + 1)
+        return True
+
+
+class _OnlyPair(logging.Filter):
+    """Lets a pair's own rectifier.log receive only that pair's messages (and general ones)."""
+    def __init__(self, k):
+        super().__init__()
+        self.k = k
+
+    def filter(self, record):
+        return getattr(record, "pair_idx", None) in (None, self.k)
+
+
+def setup_logging(out_dirs, extra_handler=None):
+    """out_dirs: one output folder or a list of them (one rectifier.log in each)."""
+    out_dirs = [out_dirs] if isinstance(out_dirs, str) else list(out_dirs)
     for h in list(log.handlers):
         log.removeHandler(h)
         h.close()
+    for f in list(log.filters):
+        log.removeFilter(f)
     log.setLevel(logging.INFO)
     log.propagate = False
-    fmt_ = logging.Formatter("%(asctime)s %(message)s", "%Y-%m-%d %H:%M:%S")
-    hs = [logging.FileHandler(os.path.join(out_dir, "rectifier.log"))]
+    log.addFilter(_PairTag())
+    fmt_ = logging.Formatter("%(asctime)s %(pair)s%(message)s", "%Y-%m-%d %H:%M:%S")
+    hs = []
+    for k, o in enumerate(out_dirs):
+        fh = logging.FileHandler(os.path.join(o, "rectifier.log"))
+        if len(out_dirs) > 1:
+            fh.addFilter(_OnlyPair(k))
+        hs.append(fh)
     if sys.stdout is not None:
         hs.append(logging.StreamHandler(sys.stdout))
     if extra_handler is not None:
@@ -794,40 +827,73 @@ def setup_logging(out_dir, extra_handler=None):
         log.addHandler(h)
 
 
-def watch_loop(watch, out_dir, ref_paths, stop_event, make_fig=True, interval=5.0, settle=3.0,
-               reprocess=False, once=False):
-    """Run until stop_event is set (or one pass if once=True)."""
+def check_pairs(pairs):
+    """pairs: list of (incoming, output). Returns an error message, or None if usable."""
+    if not pairs:
+        return "no incoming/output folders given"
+    ins = [os.path.normcase(os.path.abspath(w)) for w, _ in pairs]
+    outs = [os.path.normcase(os.path.abspath(o)) for _, o in pairs]
+    for k, (w, o) in enumerate(pairs):
+        if not os.path.isdir(w):
+            return "incoming folder %d does not exist: %s" % (k + 1, w)
+    if len(set(ins)) < len(ins):
+        return "the two incoming folders must be different"
+    if len(set(outs)) < len(outs):
+        return "the two output folders must be different"
+    for o in outs:
+        if o in ins:
+            return "an output folder cannot also be an incoming folder"
+    return None
+
+
+def watch_loop(pairs, ref_paths, stop_event, make_fig=True, interval=5.0, settle=3.0, reprocess=False, once=False):
+    """Watch every (incoming, output) pair until stop_event is set (or one pass if once=True).
+    Each pair is independent: its own output folder, state, rectifier_log.csv and rectifier.log."""
     import threading  # noqa: F401  (stop_event is a threading.Event)
-    os.makedirs(out_dir, exist_ok=True)
-    if os.path.abspath(watch) == os.path.abspath(out_dir):
-        log.error("the incoming and output folders must be different")
+    err = check_pairs(pairs)
+    if err:
+        log.error(err)
         return 2
-    state = {} if reprocess else load_state(out_dir)
-    pending = {}
     for rp in ref_paths:
         try:
             load_reference(rp)
-        except Exception as err:
-            log.error("cannot use reference %s: %s", rp, err)
+        except Exception as e_:
+            log.error("cannot use reference %s: %s", rp, e_)
             return 2
-    log.info("watching %s -> %s (references: %s)", watch, out_dir,
-             ", ".join(os.path.splitext(os.path.basename(p))[0] for p in ref_paths))
-    if once:
-        scan(watch, out_dir, ref_paths, state, pending, make_fig, 0)
-        return 0
-    while not stop_event.is_set():
-        scan(watch, out_dir, ref_paths, state, pending, make_fig, settle)
-        stop_event.wait(interval)
-    log.info("stopped")
+    slots = []
+    for k, (w, o) in enumerate(pairs):
+        os.makedirs(o, exist_ok=True)
+        slots.append(dict(watch=w, out=o, state={} if reprocess else load_state(o), pending={}))
+        _CURRENT_PAIR["idx"] = k
+        log.info("watching %s -> %s", w, o)
+    _CURRENT_PAIR["idx"] = None
+    log.info("references: %s", ", ".join(os.path.splitext(os.path.basename(p))[0] for p in ref_paths))
+    try:
+        while True:
+            for k, sl in enumerate(slots):
+                if stop_event.is_set():
+                    break
+                _CURRENT_PAIR["idx"] = k
+                scan(sl["watch"], sl["out"], ref_paths, sl["state"], sl["pending"], make_fig, 0 if once else settle)
+            _CURRENT_PAIR["idx"] = None
+            if once or stop_event.is_set():
+                break
+            stop_event.wait(interval)
+    finally:
+        _CURRENT_PAIR["idx"] = None
+    if not once:
+        log.info("stopped")
     return 0
 
 
 def main(argv=None):
     import threading
-    ap = argparse.ArgumentParser(description="Watch a folder and rectify Techimp .pd2 files. "
+    ap = argparse.ArgumentParser(description="Watch one or two folders and rectify Techimp .pd2 files. "
                                              "Run without arguments to open the application window.")
-    ap.add_argument("--watch", required=True, help="folder where new .pd2 files arrive")
-    ap.add_argument("--out", required=True, help="folder for rectified files (created if missing)")
+    ap.add_argument("--watch", required=True, help="incoming folder 1 (where new .pd2 files arrive)")
+    ap.add_argument("--out", required=True, help="output folder 1 for rectified files (created if missing)")
+    ap.add_argument("--watch2", default=None, help="incoming folder 2 (optional)")
+    ap.add_argument("--out2", default=None, help="output folder 2 (needed with --watch2)")
     ap.add_argument("--refs", default=None, help="extra folder of reference waveforms (.txt), or one file; "
                                                  "added to the built-in B1_083, TF_B1, TF_B2, TF_B3")
     ap.add_argument("--once", action="store_true", help="process the files present now, then exit")
@@ -837,12 +903,16 @@ def main(argv=None):
     ap.add_argument("--no-figures", action="store_true", help="do not write _analysis.png figures")
     ap.add_argument("--reprocess", action="store_true", help="forget earlier runs and process every file again")
     a = ap.parse_args(argv)
-    os.makedirs(a.out, exist_ok=True)
-    setup_logging(a.out)
+    if bool(a.watch2) != bool(a.out2):
+        ap.error("--watch2 and --out2 must be given together")
+    pairs = [(a.watch, a.out)] + ([(a.watch2, a.out2)] if a.watch2 else [])
+    for _, o in pairs:
+        os.makedirs(o, exist_ok=True)
+    setup_logging([o for _, o in pairs])
     stop = threading.Event()
     try:
-        return watch_loop(a.watch, a.out, reference_set(a.refs), stop, not a.no_figures, a.interval,
-                          a.settle, a.reprocess, a.once)
+        return watch_loop(pairs, reference_set(a.refs), stop, not a.no_figures, a.interval, a.settle,
+                          a.reprocess, a.once)
     except KeyboardInterrupt:
         stop.set()
         log.info("stopped")
@@ -868,11 +938,13 @@ def gui(selftest=False):
 
     root = tk.Tk()
     root.title(APP_NAME)
-    root.geometry("860x520")
+    root.geometry("900x600")
     root.minsize(640, 380)
 
     watch_var = tk.StringVar(value=settings.get("watch", ""))
     out_var = tk.StringVar(value=settings.get("out", ""))
+    watch2_var = tk.StringVar(value=settings.get("watch2", ""))
+    out2_var = tk.StringVar(value=settings.get("out2", ""))
     ref_var = tk.StringVar(value=settings.get("refs", ""))
     fig_var = tk.BooleanVar(value=settings.get("figures", True))
     auto_var = tk.BooleanVar(value=settings.get("autostart", False))
@@ -898,21 +970,29 @@ def gui(selftest=False):
         tk.Button(frm, text="Browse…", command=browse, width=10).grid(row=r, column=2)
         return e
 
-    folder_row(0, "Incoming folder", watch_var, "Folder where new .pd2 files arrive")
-    folder_row(1, "Output folder", out_var, "Folder for rectified files")
-    folder_row(2, "Extra references", ref_var, "Optional folder of extra reference waveforms (.txt)")
+    folder_row(0, "Incoming folder 1", watch_var, "Folder 1 where new .pd2 files arrive")
+    folder_row(1, "Output folder 1", out_var, "Folder for rectified files from incoming folder 1")
+    tk.Frame(frm, height=6).grid(row=2, column=0)
+    folder_row(3, "Incoming folder 2", watch2_var, "Folder 2 where new .pd2 files arrive (optional)")
+    folder_row(4, "Output folder 2", out2_var, "Folder for rectified files from incoming folder 2")
+    tk.Label(frm, text="(optional – leave both empty to watch only folder 1)", fg="#666", anchor="w").grid(
+        row=5, column=1, sticky="w", padx=4)
+    tk.Frame(frm, height=6).grid(row=6, column=0)
+    folder_row(7, "Extra references", ref_var, "Optional folder of extra reference waveforms (.txt)")
     frm.columnconfigure(1, weight=1)
     tk.Label(frm, text="(optional – built in: B1_083, TF_B1, TF_B2, TF_B3; any .txt waveform in this folder is added)",
-             fg="#666", anchor="w").grid(row=3, column=1, sticky="w", padx=4)
+             fg="#666", anchor="w").grid(row=8, column=1, sticky="w", padx=4)
 
     bar = tk.Frame(root, padx=10)
     bar.pack(fill="x")
     start_btn = tk.Button(bar, text="Start watching", width=16)
     stop_btn = tk.Button(bar, text="Stop", width=10, state="disabled")
-    open_btn = tk.Button(bar, text="Open output folder", width=18)
+    open_btn = tk.Button(bar, text="Open output 1", width=13)
+    open2_btn = tk.Button(bar, text="Open output 2", width=13)
     start_btn.pack(side="left")
     stop_btn.pack(side="left", padx=6)
     open_btn.pack(side="left")
+    open2_btn.pack(side="left", padx=(6, 0))
     tk.Checkbutton(bar, text="Make analysis figures", variable=fig_var).pack(side="left", padx=12)
     tk.Checkbutton(bar, text="Start watching when opened", variable=auto_var).pack(side="left")
     tk.Label(bar, textvariable=status_var, fg="#0a6", anchor="e").pack(side="right")
@@ -945,14 +1025,21 @@ def gui(selftest=False):
 
     def start():
         w, o, r = watch_var.get().strip(), out_var.get().strip(), ref_var.get().strip()
+        w2, o2 = watch2_var.get().strip(), out2_var.get().strip()
         if not w or not os.path.isdir(w):
-            messagebox.showerror(APP_NAME, "Choose an existing incoming folder.")
+            messagebox.showerror(APP_NAME, "Choose an existing incoming folder 1.")
             return
         if not o:
-            messagebox.showerror(APP_NAME, "Choose an output folder.")
+            messagebox.showerror(APP_NAME, "Choose output folder 1.")
             return
-        if os.path.abspath(w) == os.path.abspath(o):
-            messagebox.showerror(APP_NAME, "The incoming and output folders must be different.")
+        if bool(w2) != bool(o2):
+            messagebox.showerror(APP_NAME, "For the second pair, fill in both incoming folder 2 and output folder 2 "
+                                           "(or leave both empty).")
+            return
+        pairs = [(w, o)] + ([(w2, o2)] if w2 else [])
+        problem = check_pairs(pairs)
+        if problem:
+            messagebox.showerror(APP_NAME, problem[0].upper() + problem[1:] + ".")
             return
         if r and not os.path.exists(r):
             messagebox.showerror(APP_NAME, "The extra references folder was not found:\n%s\n\n"
@@ -966,15 +1053,17 @@ def gui(selftest=False):
             messagebox.showerror(APP_NAME, "Cannot use the reference waveforms:\n%s" % err)
             return
         try:
-            os.makedirs(o, exist_ok=True)
+            for _, oo in pairs:
+                os.makedirs(oo, exist_ok=True)
         except OSError as err:
             messagebox.showerror(APP_NAME, "Cannot create the output folder:\n%s" % err)
             return
-        save_settings(dict(watch=w, out=o, refs=r, figures=bool(fig_var.get()), autostart=bool(auto_var.get())))
+        save_settings(dict(watch=w, out=o, watch2=w2, out2=o2, refs=r, figures=bool(fig_var.get()),
+                           autostart=bool(auto_var.get())))
         h = QueueHandler()
-        setup_logging(o, h)
+        setup_logging([oo for _, oo in pairs], h)
         stop = threading.Event()
-        th = threading.Thread(target=watch_loop, args=(w, o, ref_path, stop, bool(fig_var.get())),
+        th = threading.Thread(target=watch_loop, args=(pairs, ref_path, stop, bool(fig_var.get())),
                               daemon=True)
         worker.update(thread=th, stop=stop)
         th.start()
@@ -986,8 +1075,8 @@ def gui(selftest=False):
             status_var.set("Stopping…")
             stop_btn.configure(state="disabled")
 
-    def open_out():
-        o = out_var.get().strip()
+    def open_out(var=out_var):
+        o = var.get().strip()
         if o and os.path.isdir(o):
             if sys.platform.startswith("win"):
                 os.startfile(o)
@@ -998,17 +1087,20 @@ def gui(selftest=False):
     def on_close():
         if worker["stop"] is not None:
             worker["stop"].set()
-        save_settings(dict(watch=watch_var.get(), out=out_var.get(), refs=ref_var.get(),
-                           figures=bool(fig_var.get()), autostart=bool(auto_var.get())))
+        save_settings(dict(watch=watch_var.get(), out=out_var.get(), watch2=watch2_var.get(), out2=out2_var.get(),
+                           refs=ref_var.get(), figures=bool(fig_var.get()), autostart=bool(auto_var.get())))
         root.destroy()
 
     start_btn.configure(command=start)
     stop_btn.configure(command=stop)
-    open_btn.configure(command=open_out)
+    open_btn.configure(command=lambda: open_out(out_var))
+    open2_btn.configure(command=lambda: open_out(out2_var))
     root.protocol("WM_DELETE_WINDOW", on_close)
     add_line("%s ready. Choose the folders and press Start watching." % APP_NAME)
+    add_line("Files from incoming folder 1 go to output folder 1, files from incoming folder 2 to output folder 2. "
+             "Log lines are marked [1] or [2].")
     add_line("New .pd2 files are processed once they have finished copying. "
-             "Results and rectifier_log.csv go to the output folder.")
+             "Each output folder gets its own rectifier_log.csv and rectifier.log.")
     root.after(300, poll)
     if auto_var.get() and not selftest and watch_var.get() and out_var.get():
         root.after(800, start)

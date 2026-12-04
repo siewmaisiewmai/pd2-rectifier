@@ -31,6 +31,21 @@ jobs:
           }
           Write-Host "Self-check passed"
 
+      - name: Self-check - two incoming folders to two output folders
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path tests2 | Out-Null
+          Copy-Item tests\B1_086.pd2 tests2\B1_086.pd2
+          $p = Start-Process -FilePath "dist\PD2Rectifier.exe" -ArgumentList "--watch","tests","--out","pair1_out","--watch2","tests2","--out2","pair2_out","--once" -Wait -PassThru
+          Get-Content pair1_out\rectifier.log
+          Get-Content pair2_out\rectifier.log
+          if ($p.ExitCode -ne 0) { throw "PD2Rectifier.exe exited with code $($p.ExitCode)" }
+          foreach ($d in "pair1_out","pair2_out") {
+            if (-not (Test-Path "$d\B1_086_sync_corrected.pd2")) { throw "two-folder self-check failed: nothing written to $d" }
+          }
+          if ((Get-FileHash pair1_out\B1_086_sync_corrected.pd2).Hash -ne (Get-FileHash pair2_out\B1_086_sync_corrected.pd2).Hash) { throw "the two outputs differ" }
+          Write-Host "Two-folder self-check passed"
+
       - name: Self-check - open and close the window
         continue-on-error: true
         shell: pwsh
