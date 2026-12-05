@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """
-pd2_rectifier.py - watch a folder for Techimp .pd2 files and rectify them.
+火眼金睛 (Huo Yan Jin Jing, "fiery eyes, golden pupils") - Sun Wukong's true sight,
+applied to partial discharge: watches folders for Techimp .pd2 files, finds the true
+PD among the noise, and rectifies the phase where the sync lock was lost.
 
 For every new .pd2 file that lands in the watch folder, the programme:
 
@@ -32,11 +34,11 @@ Each file is processed using only its own data.
 
 Usage
 -----
-    PD2Rectifier.exe                         opens the application window
-    PD2Rectifier.exe --watch IN --out OUT    runs without a window (logs to OUT/rectifier.log)
-    PD2Rectifier.exe ... --watch2 IN2 --out2 OUT2   also watch a second folder
-    PD2Rectifier.exe ... --once              process what is there, then exit
-    PD2Rectifier.exe ... --refs FOLDER       add extra reference waveforms (optional)
+    火眼金睛.exe                             opens the application window
+    火眼金睛.exe --watch IN --out OUT    runs without a window (logs to OUT/rectifier.log)
+    火眼金睛.exe ... --watch2 IN2 --out2 OUT2   also watch a second folder
+    火眼金睛.exe ... --once              process what is there, then exit
+    火眼金睛.exe ... --refs FOLDER       add extra reference waveforms (optional)
 
 Reference waveforms built in: gis_B1_waveform (B1_083), TF_B1, TF_B2, TF_B3.
 More can be added from a folder in the window or with --refs (two columns, time
@@ -724,13 +726,23 @@ def scan(watch, out_dir, ref_path, state, pending, make_fig, settle_s):
 # ----------------------------------------------------------------------------
 # Application: folders, settings, watcher thread
 # ----------------------------------------------------------------------------
-APP_NAME = "PD2 Rectifier"
+APP_NAME = "火眼金睛"                 # "fiery eyes, golden pupils" - Sun Wukong's true sight
+APP_SUBTITLE = "True sight for partial discharge · Techimp PD2 rectifier"
 FROZEN = getattr(sys, "frozen", False)
 
 
 def app_dir():
     """Folder of the .exe (frozen) or of this script."""
     return os.path.dirname(sys.executable if FROZEN else os.path.abspath(__file__))
+
+
+def asset(name):
+    """Path of a bundled decoration file (emblem, banner ...), or None."""
+    for d in (os.path.join(getattr(sys, "_MEIPASS", app_dir()), "assets"), os.path.join(app_dir(), "assets")):
+        p = os.path.join(d, name)
+        if os.path.isfile(p):
+            return p
+    return None
 
 
 def reference_set(extra=None):
@@ -936,10 +948,38 @@ def gui(selftest=False):
         def emit(self, record):
             q.put(self.format(record))
 
+    # palette: crimson and gold (Sun Wukong), on warm parchment
+    CRIMSON, CRIMSON_D, GOLD, GOLD_D, PAPER, INKC = "#7a1010", "#4a0808", "#f0be3c", "#b07612", "#fbf3e0", "#2a1208"
     root = tk.Tk()
-    root.title(APP_NAME)
-    root.geometry("900x600")
-    root.minsize(640, 380)
+    root.title("%s  —  %s" % (APP_NAME, APP_SUBTITLE))
+    root.geometry("920x700")
+    root.minsize(700, 520)
+    root.configure(bg=PAPER)
+    images = {}
+    try:
+        if asset("emblem_64.png"):
+            images["icon"] = tk.PhotoImage(file=asset("emblem_64.png"))
+            root.iconphoto(True, images["icon"])
+        if sys.platform.startswith("win") and asset("app.ico"):
+            root.iconbitmap(default=asset("app.ico"))
+    except Exception:
+        pass
+    # banner: fiery golden eye under the golden fillet, title, auspicious clouds; staff as divider
+    head = tk.Frame(root, bg=CRIMSON_D)
+    head.pack(fill="x")
+    try:
+        images["banner"] = tk.PhotoImage(file=asset("banner.png"))
+        tk.Label(head, image=images["banner"], bd=0, bg=CRIMSON_D, anchor="w").pack(side="left")
+    except Exception:
+        tk.Label(head, text=APP_NAME, font=("KaiTi", 36, "bold"), fg=GOLD, bg=CRIMSON, padx=16, pady=8).pack(side="left")
+        tk.Label(head, text=APP_SUBTITLE, fg=PAPER, bg=CRIMSON).pack(side="left")
+    staff_bar = tk.Frame(root, bg=PAPER)
+    staff_bar.pack(fill="x")
+    try:
+        images["staff"] = tk.PhotoImage(file=asset("staff.png"))
+        tk.Label(staff_bar, image=images["staff"], bd=0, bg=PAPER).pack(fill="x")
+    except Exception:
+        tk.Frame(staff_bar, height=4, bg=GOLD).pack(fill="x")
 
     watch_var = tk.StringVar(value=settings.get("watch", ""))
     out_var = tk.StringVar(value=settings.get("out", ""))
@@ -951,12 +991,13 @@ def gui(selftest=False):
     status_var = tk.StringVar(value="Stopped")
     worker = {"thread": None, "stop": None}
 
-    frm = tk.Frame(root, padx=10, pady=8)
+    frm = tk.Frame(root, padx=10, pady=8, bg=PAPER)
     frm.pack(fill="x")
 
     def folder_row(r, label, var, hint, pick_file=False):
-        tk.Label(frm, text=label, anchor="w", width=18).grid(row=r, column=0, sticky="w", pady=3)
-        e = tk.Entry(frm, textvariable=var)
+        tk.Label(frm, text=label, anchor="w", width=18, bg=PAPER, fg=INKC).grid(row=r, column=0, sticky="w", pady=3)
+        e = tk.Entry(frm, textvariable=var, relief="solid", bd=1, highlightthickness=1,
+                     highlightcolor=GOLD, highlightbackground="#e2cfa3")
         e.grid(row=r, column=1, sticky="ew", padx=4)
 
         def browse():
@@ -967,38 +1008,47 @@ def gui(selftest=False):
                 d = filedialog.askdirectory(title=hint, initialdir=start_dir)
             if d:
                 var.set(os.path.normpath(d))
-        tk.Button(frm, text="Browse…", command=browse, width=10).grid(row=r, column=2)
+        tk.Button(frm, text="Browse…", command=browse, width=10, bg="#f6e3b4", fg=INKC,
+                  activebackground=GOLD, relief="groove").grid(row=r, column=2)
         return e
 
     folder_row(0, "Incoming folder 1", watch_var, "Folder 1 where new .pd2 files arrive")
     folder_row(1, "Output folder 1", out_var, "Folder for rectified files from incoming folder 1")
-    tk.Frame(frm, height=6).grid(row=2, column=0)
+    tk.Frame(frm, height=6, bg=PAPER).grid(row=2, column=0)
     folder_row(3, "Incoming folder 2", watch2_var, "Folder 2 where new .pd2 files arrive (optional)")
     folder_row(4, "Output folder 2", out2_var, "Folder for rectified files from incoming folder 2")
-    tk.Label(frm, text="(optional – leave both empty to watch only folder 1)", fg="#666", anchor="w").grid(
+    tk.Label(frm, text="(optional – leave both empty to watch only folder 1)", fg="#8a6a3a", bg=PAPER, anchor="w").grid(
         row=5, column=1, sticky="w", padx=4)
-    tk.Frame(frm, height=6).grid(row=6, column=0)
+    tk.Frame(frm, height=6, bg=PAPER).grid(row=6, column=0)
     folder_row(7, "Extra references", ref_var, "Optional folder of extra reference waveforms (.txt)")
     frm.columnconfigure(1, weight=1)
     tk.Label(frm, text="(optional – built in: B1_083, TF_B1, TF_B2, TF_B3; any .txt waveform in this folder is added)",
-             fg="#666", anchor="w").grid(row=8, column=1, sticky="w", padx=4)
+             fg="#8a6a3a", bg=PAPER, anchor="w").grid(row=8, column=1, sticky="w", padx=4)
 
-    bar = tk.Frame(root, padx=10)
+    bar = tk.Frame(root, padx=10, bg=PAPER)
     bar.pack(fill="x")
-    start_btn = tk.Button(bar, text="Start watching", width=16)
-    stop_btn = tk.Button(bar, text="Stop", width=10, state="disabled")
-    open_btn = tk.Button(bar, text="Open output 1", width=13)
-    open2_btn = tk.Button(bar, text="Open output 2", width=13)
+    btn_main = dict(bg=CRIMSON, fg=GOLD, activebackground="#9c1c14", activeforeground="#ffe28a",
+                    disabledforeground="#c99a8a", relief="raised", bd=2, font=("Segoe UI", 10, "bold"))
+    btn_plain = dict(bg="#f6e3b4", fg=INKC, activebackground=GOLD, relief="groove")
+    start_btn = tk.Button(bar, text="Start watching", width=16, **btn_main)
+    stop_btn = tk.Button(bar, text="Stop", width=10, state="disabled", **btn_main)
+    open_btn = tk.Button(bar, text="Open output 1", width=13, **btn_plain)
+    open2_btn = tk.Button(bar, text="Open output 2", width=13, **btn_plain)
     start_btn.pack(side="left")
     stop_btn.pack(side="left", padx=6)
     open_btn.pack(side="left")
     open2_btn.pack(side="left", padx=(6, 0))
-    tk.Checkbutton(bar, text="Make analysis figures", variable=fig_var).pack(side="left", padx=12)
-    tk.Checkbutton(bar, text="Start watching when opened", variable=auto_var).pack(side="left")
-    tk.Label(bar, textvariable=status_var, fg="#0a6", anchor="e").pack(side="right")
+    chk = dict(bg=PAPER, fg=INKC, activebackground=PAPER, selectcolor="#fff8e6")
+    tk.Checkbutton(bar, text="Make analysis figures", variable=fig_var, **chk).pack(side="left", padx=12)
+    tk.Checkbutton(bar, text="Start watching when opened", variable=auto_var, **chk).pack(side="left")
+    tk.Label(bar, textvariable=status_var, fg=CRIMSON, bg=PAPER, font=("Segoe UI", 10, "bold"),
+             anchor="e").pack(side="right")
 
-    txt = ScrolledText(root, height=18, state="disabled", font=("Consolas", 9))
-    txt.pack(fill="both", expand=True, padx=10, pady=8)
+    logwrap = tk.Frame(root, bg=GOLD_D, padx=2, pady=2)
+    logwrap.pack(fill="both", expand=True, padx=10, pady=8)
+    txt = ScrolledText(logwrap, height=16, state="disabled", font=("Consolas", 9), bg="#1e130c", fg="#f3d9a0",
+                       insertbackground=GOLD, relief="flat", bd=0)
+    txt.pack(fill="both", expand=True)
 
     def add_line(s):
         txt.configure(state="normal")
@@ -1021,7 +1071,7 @@ def gui(selftest=False):
     def set_running(on):
         start_btn.configure(state="disabled" if on else "normal")
         stop_btn.configure(state="normal" if on else "disabled")
-        status_var.set("Watching…" if on else "Stopped")
+        status_var.set("火眼金睛 watching…" if on else "Stopped")
 
     def start():
         w, o, r = watch_var.get().strip(), out_var.get().strip(), ref_var.get().strip()
@@ -1096,7 +1146,7 @@ def gui(selftest=False):
     open_btn.configure(command=lambda: open_out(out_var))
     open2_btn.configure(command=lambda: open_out(out2_var))
     root.protocol("WM_DELETE_WINDOW", on_close)
-    add_line("%s ready. Choose the folders and press Start watching." % APP_NAME)
+    add_line("%s ready - true sight for PD. Choose the folders and press Start watching." % APP_NAME)
     add_line("Files from incoming folder 1 go to output folder 1, files from incoming folder 2 to output folder 2. "
              "Log lines are marked [1] or [2].")
     add_line("New .pd2 files are processed once they have finished copying. "
@@ -1105,7 +1155,12 @@ def gui(selftest=False):
     if auto_var.get() and not selftest and watch_var.get() and out_var.get():
         root.after(800, start)
     if selftest:
-        root.after(1500, root.destroy)
+        try:
+            root.lift()
+            root.attributes("-topmost", True)
+        except Exception:
+            pass
+        root.after(8000, root.destroy)
     root.mainloop()
     return 0
 

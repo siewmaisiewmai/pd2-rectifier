@@ -1,8 +1,11 @@
-PD2 RECTIFIER - Windows application
-===================================
+火眼金睛 (Huo Yan Jin Jing) - Windows application
+===================================================
+"Fiery eyes, golden pupils": Sun Wukong's true sight, which sees through every
+disguise. This program does the same for partial discharge - it picks the true PD
+out of the noise and rectifies the phase where the sync lock was lost.
 
-No Python or installation needed. Copy this folder anywhere (e.g. C:\PD2Rectifier)
-and double-click PD2Rectifier.exe.
+No Python or installation needed. Copy this folder anywhere (e.g. C:\HuoYanJinJing)
+and double-click 火眼金睛.exe.
 
 USING IT
   1. Incoming folder 1 - where new .pd2 files arrive.
@@ -19,7 +22,7 @@ USING IT
      "Open output 1" / "Open output 2" open the output folders.
 
   The folders and options are remembered. Tick "Start watching when opened" and
-  put a shortcut to PD2Rectifier.exe in the Startup folder (Win+R, type
+  put a shortcut to 火眼金睛.exe in the Startup folder (Win+R, type
   shell:startup) to have it watch automatically after every log-in.
 
 OUTPUT (per input file)
@@ -73,5 +76,5 @@ FIRST START
   - Start-up takes a few seconds while the program unpacks itself.
 
 COMMAND LINE (optional, no window)
-  PD2Rectifier.exe --watch C:\in --out C:\out [--watch2 C:\in2 --out2 C:\out2]
+  火眼金睛.exe --watch C:\in --out C:\out [--watch2 C:\in2 --out2 C:\out2]
                    [--once] [--refs C:\my_references] [--no-figures]
