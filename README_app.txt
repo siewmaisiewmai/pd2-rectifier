@@ -40,13 +40,16 @@ OUTPUT (per input file)
 
 OPPOSITE-POLARITY PD
   Each PD keeps the polarity it has on the PRPD (sign of its largest sample).
-  Cluster range: the general phase range of the positive and of the negative
-  cluster, taken from the PD whose +-20 deg neighbourhood holds at least as many
-  PD of their own polarity as of the other - from the first to the last of them,
-  with no extra margin. Shown in rectifier_log.csv as pos/neg_cluster_range_deg.
-  A PD inside a cluster's range is reported as opposite polarity when
-    - its PRPD polarity is opposite to the cluster,
-    - its first spike (at the trigger) is of that opposite polarity too,
+  The clusters of each polarity are found separately: the phase ranges where
+  that polarity's PD are dense, from the cluster's first to its last pulse, with
+  no extra margin. A polarity can have several clusters, and a positive and a
+  negative cluster can sit at the same phase. Shown in rectifier_log.csv as
+  pos/neg_cluster_range_deg.
+  A PD is reported as opposite polarity when
+    - it lies inside a cluster of the other polarity, and not inside a cluster
+      of its own polarity (where both polarities form clusters at the same phase,
+      neither is counted as opposite),
+    - its first spike (at the trigger) is of its own polarity too,
     - the lobe of the other sign next to the first spike is at most half its size
       (pulses with two lobes of similar size are left out),
     - it is not slow-wave interference.
@@ -54,6 +57,9 @@ OPPOSITE-POLARITY PD
   phase, first spike) and counted in rectifier_log.csv (opposite_polarity,
   opposite_polarity_pd). The PD number is the pulse's position in
   <name>_PD_extracted.pd2, as PDProcessing shows it (e.g. 440/497).
+  Phases are never shifted. A file that stayed locked to the sync from start
+  to end keeps its recorded phase exactly; only files that lost the lock or
+  never locked are rectified.
   Phases are the corrected phases with no phase shift: in PDProcessing set the
   phase shift to 0 to see them at the same angles.
 

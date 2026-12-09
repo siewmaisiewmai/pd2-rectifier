@@ -20,6 +20,8 @@ For every new .pd2 file that lands in the watch folder, the programme:
      the file's own locked segment. If the file never locked, the drift of the
      free-running reference is removed and its mean position is kept
      (absolute phase is then unknown).
+     If the file stayed locked to the sync from start to end, nothing is
+     rectified: the phase and the sync-frequency field are kept as recorded.
   5. Writes, into the output folder:
         <name>_PD_extracted.pd2     PD pulses only, corrected phase
         <name>_sync_corrected.pd2   every pulse, corrected phase
@@ -28,12 +30,13 @@ For every new .pd2 file that lands in the watch folder, the programme:
         <name>_analysis.png         diagnostic figure (if matplotlib is installed)
      and appends one line per file to rectifier_log.csv.
   6. Opposite-polarity search. Each PD is given the polarity it has on the PRPD
-     (sign of its largest sample). The general phase range of the positive and
-     of the negative cluster is found from the corrected phases: pulses whose
-     +-20 deg neighbourhood holds at least as many PD of their own polarity as
-     of the other, from the first to the last of them (no extra margin).
-     A PD of the opposite polarity lying inside a cluster's range is reported if
-       - its first spike (around the trigger) is also of the opposite polarity,
+     (sign of its largest sample). The clusters of each polarity are found
+     separately from the phases (a polarity can have several clusters, and a
+     positive and a negative cluster can sit at the same phase). A cluster's range
+     runs from its first to its last pulse, with no extra margin.
+     A PD lying inside a cluster of the other polarity - and not inside a cluster
+     of its own polarity - is reported if
+       - its first spike (around the trigger) is of its own (PRPD) polarity too,
        - the opposite lobe next to that first spike is at most half its size
          (pulses with two lobes of similar size are left out),
        - it is not slow-wave interference.
@@ -115,7 +118,11 @@ FREE_RUN_SD_DEG = 0.2       # residual sd below this = free-running (perfectly l
 MIN_LOCK_PULSES = 3
 MIN_LOCK_SPAN_S = 0.3
 # opposite-polarity search
-OPP_NEIGHBOUR_DEG = 20.0    # neighbourhood that decides whether a PD belongs to its cluster
+OPP_NEIGHBOUR_DEG = 20.0    # neighbourhood for the density of a polarity's pulses
+OPP_CORE_FRAC = 0.10        # cluster core: density >= this fraction of the polarity's densest point
+OPP_CORE_MIN = 5            # ... and at least this many neighbours of the same polarity
+OPP_SPLIT_DEG = 20.0        # cores further apart than this are separate clusters
+OPP_GROW_DEG = 10.0         # a cluster's range reaches out to its pulses while steps are <= this
 OPP_MAX_LOBE = 0.5          # opposite lobe next to the first spike, as a fraction of it
 OPP_MAX_SLOW_MV = 1.0       # slow-wave interference limit (40-sample moving average, mV)
 
@@ -494,6 +501,14 @@ def analyse(d, ref):
         dev = None
         res["notes"].append("absolute phase unknown (no lock in file)")
     phase = np.mod(360.0 * f * t + phi0, 360.0)
+    write_f = f
+    if lock is not None and lock["a"] == 0 and lock["b"] >= n and not events:
+        # locked to the sync for the whole file, never lost: nothing to rectify - the phase and the
+        # sync-frequency field are kept exactly as recorded (no shift, no re-timing)
+        phase = np.mod(ph, 360.0)
+        mode = "locked throughout - phase kept as recorded"
+        dev = 0.0
+        write_f = None
 
     # free-running period at the start
     pre = segs[0] if segs else None
@@ -502,7 +517,7 @@ def analyse(d, ref):
 
     pos_idx = sel[peak[sel] > 0]
     neg_idx = sel[peak[sel] < 0]
-    res.update(f=f, f_src=f_src, f_ti=f_ti, sd_ti=sd_ti, coh_ti=coh_ti, f_lock=f_lock, f_instr=f_instr,
+    res.update(f=f, write_f=write_f, f_src=f_src, f_ti=f_ti, sd_ti=sd_ti, coh_ti=coh_ti, f_lock=f_lock, f_instr=f_instr,
                f_free=f_free, phi0=phi0, phase=phase, mode=mode, losses=losses, lock=lock,
                resid=r, lock_dev=dev, n_pos=len(pos_idx), n_neg=len(neg_idx),
                cl_pos=circ_mean(phase[pos_idx]) if len(pos_idx) else None,
@@ -516,28 +531,59 @@ def _ang_dist(a, b):
     return np.abs((np.asarray(a, float) - b + 180.0) % 360.0 - 180.0)
 
 
-def cluster_extent(phase, pol, cl):
-    """General phase range (start, width) of the cluster of polarity cl, or None.
-    Members: PD of that polarity whose +-OPP_NEIGHBOUR_DEG neighbourhood holds at least as
-    many PD of their own polarity as of the other. Range: first to last member, i.e. the
-    circle minus the largest empty gap between members."""
-    own, other = phase[pol == cl], phase[pol == -cl]
-    mem = [x for x in own
-           if (_ang_dist(own, x) <= OPP_NEIGHBOUR_DEG).sum() - 1 >= (_ang_dist(other, x) <= OPP_NEIGHBOUR_DEG).sum()]
-    if len(mem) < 2:
-        return None
-    m = np.sort(np.mod(mem, 360.0))
-    gaps = np.diff(np.r_[m, m[0] + 360.0])
-    g = int(np.argmax(gaps))
-    return float(m[(g + 1) % len(m)]), float(360.0 - gaps[g])
+def polarity_clusters(phase, pol, cl):
+    """Phase ranges [(start, width), ...] of the clusters of polarity cl (a polarity can have several,
+    and a positive and a negative cluster can share the same phase).
+    Core: PD of that polarity with at least max(OPP_CORE_MIN, OPP_CORE_FRAC x the densest) PD of the
+    same polarity within +-OPP_NEIGHBOUR_DEG. Cores closer than OPP_SPLIT_DEG form one cluster, which
+    then takes in neighbouring PD of its polarity while the step is <= OPP_GROW_DEG, so the range runs
+    from the cluster's first to its last pulse with no extra margin."""
+    own = np.sort(np.mod(phase[pol == cl], 360.0))
+    if len(own) < OPP_CORE_MIN:
+        return []
+    cnt = np.array([(_ang_dist(own, x) <= OPP_NEIGHBOUR_DEG).sum() - 1 for x in own])
+    core = own[cnt >= max(OPP_CORE_MIN, OPP_CORE_FRAC * cnt.max())]
+    if len(core) == 0:
+        return []
+    gaps = np.diff(np.r_[core, core[0] + 360.0])
+    if (gaps <= OPP_SPLIT_DEG).all():
+        return [(0.0, 360.0)]
+    g0 = int(np.argmax(gaps))
+    order = np.r_[core[g0 + 1:], core[:g0 + 1] + 360.0]
+    arcs, s0, e0 = [], order[0], order[0]
+    for x in order[1:]:
+        if x - e0 > OPP_SPLIT_DEG:
+            arcs.append((s0, e0))
+            s0 = x
+        e0 = x
+    arcs.append((s0, e0))
+    ext = np.r_[own - 360.0, own, own + 360.0, own + 720.0]
+    out = []
+    for s0, e0 in arcs:
+        while True:
+            c = ext[(ext < s0) & (ext >= s0 - OPP_GROW_DEG)]
+            if not len(c):
+                break
+            s0 = c.min()
+        while True:
+            c = ext[(ext > e0) & (ext <= e0 + OPP_GROW_DEG)]
+            if not len(c):
+                break
+            e0 = c.max()
+        out.append((float(np.mod(s0, 360.0)), float(min(e0 - s0, 360.0))))
+    return out
+
+
+def _in_ranges(x, ranges):
+    return any(np.mod(x - st, 360.0) <= wd for st, wd in ranges)
 
 
 def opposite_polarity(d, res):
-    """PD of the opposite polarity inside the general phase range of a cluster.
-    Returns (ranges, hits); ranges = {+1: (start, width) or None, -1: ...};
-    hits = list of dicts, clean ones are the opposite-polarity PD."""
+    """PD of one polarity inside a cluster of the other polarity, where no cluster of their own
+    polarity lies. Returns (ranges, hits); ranges = {+1: [(start, width), ...], -1: [...]};
+    hits = list of dicts, the clean ones are the opposite-polarity PD."""
     sel = res["sel"]
-    ranges = {1: None, -1: None}
+    ranges = {1: [], -1: []}
     hits = []
     if len(sel) < 4:
         return ranges, hits
@@ -545,30 +591,33 @@ def opposite_polarity(d, res):
     phase = np.mod(res["phase"], 360.0)
     pol = np.sign(peak)
     for cl in (1, -1):
-        ranges[cl] = cluster_extent(phase[sel], pol[sel], cl)
-    for cl in (1, -1):
-        if ranges[cl] is None:
+        ranges[cl] = polarity_clusters(phase[sel], pol[sel], cl)
+    for i, k in enumerate(sel):
+        p = pol[k]
+        if p == 0 or not _in_ranges(phase[k], ranges[-p]) or _in_ranges(phase[k], ranges[p]):
             continue
-        st, wd = ranges[cl]
-        for i, k in enumerate(sel):
-            if pol[k] != -cl or np.mod(phase[k] - st, 360.0) > wd:
-                continue
-            x = w[k].astype(float) * 1e3
-            x = x - np.median(x[5:85])
-            f = x[95:106]
-            fs = float(f[np.argmax(np.abs(f))])
-            slow = np.abs(np.convolve(x, np.ones(40) / 40.0, "same"))[150:480].max()
-            if fs == 0 or np.sign(fs) != -cl or slow > OPP_MAX_SLOW_MV:
-                continue
-            lobe = max(float((-np.sign(fs) * f).max()), 0.0) / abs(fs)
-            hits.append(dict(pd=i + 1, k=int(k), phase=float(phase[k]), peak_mv=float(peak[k] * 1e3),
-                             first_mv=fs, cluster=cl, lobe=lobe, clean=lobe <= OPP_MAX_LOBE))
-    hits.sort(key=lambda h: h["pd"])
+        x = w[k].astype(float) * 1e3
+        x = x - np.median(x[5:85])
+        f = x[95:106]
+        fs = float(f[np.argmax(np.abs(f))])
+        slow = np.abs(np.convolve(x, np.ones(40) / 40.0, "same"))[150:480].max()
+        if fs == 0 or np.sign(fs) != p or slow > OPP_MAX_SLOW_MV:
+            continue
+        lobe = max(float((-np.sign(fs) * f).max()), 0.0) / abs(fs)
+        rng = next(r for r in ranges[-p] if np.mod(phase[k] - r[0], 360.0) <= r[1])
+        hits.append(dict(pd=i + 1, k=int(k), phase=float(phase[k]), peak_mv=float(peak[k] * 1e3),
+                         first_mv=fs, cluster=-int(p), range=rng, lobe=lobe, clean=lobe <= OPP_MAX_LOBE))
     return ranges, hits
 
 
 def fmt_range(r):
-    return "" if r is None else "%.0f-%.0f" % (r[0], (r[0] + r[1]) % 360.0)
+    if r is None:
+        return ""
+    if isinstance(r, list):
+        return " ".join(fmt_range(x) for x in r)
+    if r[1] >= 360.0:
+        return "0-360"
+    return "%.0f-%.0f" % (r[0], (r[0] + r[1]) % 360.0)
 
 
 # ----------------------------------------------------------------------------
@@ -605,25 +654,25 @@ def make_figure(path, name, d, res, ref):
     q = sel[peak[sel] < 0]
     a.scatter(phase[p], peak[p], s=14, color="#d62728", label="+ve pulses (%d)" % len(p))
     a.scatter(phase[q], peak[q], s=14, color="#1f77b4", label="-ve pulses (%d)" % len(q))
-    for cl, r in (res.get("opp_ranges") or {}).items():
-        if r is None:
-            continue
+    ylo, yhi = a.get_ylim()
+    for cl, rl in (res.get("opp_ranges") or {}).items():
         col = "#d62728" if cl > 0 else "#1f77b4"
-        st, wd = r
-        for s0, s1 in ([(st, st + wd)] if st + wd <= 360 else [(st, 360), (0, st + wd - 360)]):
-            a.axvspan(s0, s1, color=col, alpha=.07)
+        for st, wd in rl:     # shade the cluster's half of the plot: positive above zero, negative below
+            for s0, s1 in ([(st, st + wd)] if st + wd <= 360 else [(st, 360), (0, st + wd - 360)]):
+                a.fill_between([s0, s1], 0, yhi if cl > 0 else ylo, color=col, alpha=.08, lw=0)
+    a.set_ylim(ylo, yhi)
     opp = [h for h in res.get("opp_hits", []) if h["clean"]]
     if opp:
         a.scatter([h["phase"] for h in opp], [h["peak_mv"] for h in opp], s=160, facecolors="none",
                   edgecolors="k", lw=1.8, zorder=5, label="opposite polarity (%d)" % len(opp))
-        for m, h in enumerate(sorted(opp, key=lambda h: h["phase"])):
+        for m, h in enumerate(sorted(opp, key=lambda h: h["phase"]) if len(opp) <= 6 else []):   # many: see the log
             dy = (12 + 11 * (m % 3)) * (1 if h["peak_mv"] > 0 else -1)
             a.annotate("PD %d" % h["pd"], (h["phase"], h["peak_mv"]), xytext=(4, dy), textcoords="offset points",
                        fontsize=7, fontweight="bold", ha="left", va="center",
                        arrowprops=dict(arrowstyle="-", lw=.6), bbox=dict(boxstyle="round,pad=0.15", fc="white", ec="none"))
     a.set_xlim(0, 360)
     a.set_xticks(range(0, 361, 45))
-    a.set_xlabel("corrected phase [deg]")
+    a.set_xlabel("phase [deg]" if res.get("write_f", 1) is None else "corrected phase [deg]")
     a.set_ylabel("peak [mV]")
     a.set_title("%s corrected PRPD (%s)" % (name, res["mode"]), fontsize=9)
     if a.get_legend_handles_labels()[1]:
@@ -691,14 +740,14 @@ def process_file(src, out_dir, ref_paths, make_fig=True):
     written = []
     if len(res["sel"]):
         p = os.path.join(out_dir, name + "_PD_extracted.pd2")
-        write_pd2(p, d, res["sel"], res["phase"], res["f"])
+        write_pd2(p, d, res["sel"], res["phase"], res.get("write_f", res["f"]))
         written.append(p)
     else:
         res["notes"].append("no PD pulses found - no extracted file")
     p = os.path.join(out_dir, name + "_sync_corrected.pd2")
-    write_pd2(p, d, np.arange(d["n"]), res["phase"], res["f"])
+    write_pd2(p, d, np.arange(d["n"]), res["phase"], res.get("write_f", res["f"]))
     written.append(p)
-    ranges, hits = {1: None, -1: None}, []
+    ranges, hits = {1: [], -1: []}, []
     try:
         ranges, hits = opposite_polarity(d, res)
     except Exception as err:   # the search must not stop the rectification
@@ -707,7 +756,7 @@ def process_file(src, out_dir, ref_paths, make_fig=True):
     opp = [h for h in hits if h["clean"]]
     p = os.path.join(out_dir, name + "_opposite_polarity.pd2")
     if opp:
-        write_pd2(p, d, np.array(sorted(h["k"] for h in opp)), res["phase"], res["f"])
+        write_pd2(p, d, np.array(sorted(h["k"] for h in opp)), res["phase"], res.get("write_f", res["f"]))
         written.append(p)
     elif os.path.exists(p):
         os.remove(p)           # left over from an earlier run of the same file
@@ -735,7 +784,7 @@ def process_file(src, out_dir, ref_paths, make_fig=True):
                notes="; ".join(res["notes"]))
     row["_opp"] = ["PD %d/%d (pulse %d) at %.1f deg, first spike %+.2f mV, inside the %s cluster %s deg" % (
         h["pd"], len(res["sel"]), h["k"] + 1, h["phase"], h["first_mv"], "positive" if h["cluster"] > 0 else "negative",
-        fmt_range(ranges[h["cluster"]])) for h in opp]
+        fmt_range(h["range"])) for h in opp]
     return row
 
 
