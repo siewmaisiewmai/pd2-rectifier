@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-pd2_rectifier.py - watch a folder for Techimp .pd2 files and rectify them.
+火眼金睛 (Huo Yan Jin Jing) - watches folders for Techimp .pd2 files and rectifies them.
 
 For every new .pd2 file that lands in the watch folder, the programme:
 
@@ -23,8 +23,21 @@ For every new .pd2 file that lands in the watch folder, the programme:
   5. Writes, into the output folder:
         <name>_PD_extracted.pd2     PD pulses only, corrected phase
         <name>_sync_corrected.pd2   every pulse, corrected phase
+        <name>_opposite_polarity.pd2  PD of the opposite polarity inside a cluster
+                                      (only written when there are any; see 6.)
         <name>_analysis.png         diagnostic figure (if matplotlib is installed)
      and appends one line per file to rectifier_log.csv.
+  6. Opposite-polarity search. Each PD is given the polarity it has on the PRPD
+     (sign of its largest sample). The general phase range of the positive and
+     of the negative cluster is found from the corrected phases: pulses whose
+     +-20 deg neighbourhood holds at least as many PD of their own polarity as
+     of the other, from the first to the last of them (no extra margin).
+     A PD of the opposite polarity lying inside a cluster's range is reported if
+       - its first spike (around the trigger) is also of the opposite polarity,
+       - the opposite lobe next to that first spike is at most half its size
+         (pulses with two lobes of similar size are left out),
+       - it is not slow-wave interference.
+     These pulses keep their corrected phase (no phase shift is applied).
 
 Waveforms and time stamps are copied unchanged. Only the phase column, the
 pulse count, the data-block length and the sync-frequency field are rewritten.
@@ -32,11 +45,11 @@ Each file is processed using only its own data.
 
 Usage
 -----
-    PD2Rectifier.exe                         opens the application window
-    PD2Rectifier.exe --watch IN --out OUT    runs without a window (logs to OUT/rectifier.log)
-    PD2Rectifier.exe ... --watch2 IN2 --out2 OUT2   also watch a second folder
-    PD2Rectifier.exe ... --once              process what is there, then exit
-    PD2Rectifier.exe ... --refs FOLDER       add extra reference waveforms (optional)
+    火眼金睛.exe                         opens the application window
+    火眼金睛.exe --watch IN --out OUT    runs without a window (logs to OUT/rectifier.log)
+    火眼金睛.exe ... --watch2 IN2 --out2 OUT2   also watch a second folder
+    火眼金睛.exe ... --once              process what is there, then exit
+    火眼金睛.exe ... --refs FOLDER       add extra reference waveforms (optional)
 
 Reference waveforms built in: gis_B1_waveform (B1_083), TF_B1, TF_B2, TF_B3.
 More can be added from a folder in the window or with --refs (two columns, time
@@ -93,7 +106,7 @@ FULL_NCC_MIN = 0.70             # ... correlation >= 0.70 (upright or inverted)
 HP_SAMPLES = 15                 # high-pass: remove a 150 ns moving average
 NOISE_WINDOW = (5, 85)          # pre-trigger samples used for the noise level
 MIN_PD_FOR_TI = 4               # minimum PD pulses to try Ti
-METHOD_TAG = "|m4"              # stored with processed files; older results are redone
+METHOD_TAG = "|m5"              # stored with processed files; older results are redone
 TI_MAX_SD_HZ = 0.01         # Ti accepted if bootstrap sd <= this (when a lock exists)
 SEARCH_HALF_BAND_HZ = 0.5   # Ti search band around the instrument's own frequency
 JUMP_DEG = 12.0             # phase step between consecutive pulses = sync disturbance
@@ -101,6 +114,10 @@ JUMP_CLUSTER_GAP_S = 0.2    # jumps closer than this belong to one event
 FREE_RUN_SD_DEG = 0.2       # residual sd below this = free-running (perfectly linear)
 MIN_LOCK_PULSES = 3
 MIN_LOCK_SPAN_S = 0.3
+# opposite-polarity search
+OPP_NEIGHBOUR_DEG = 20.0    # neighbourhood that decides whether a PD belongs to its cluster
+OPP_MAX_LOBE = 0.5          # opposite lobe next to the first spike, as a fraction of it
+OPP_MAX_SLOW_MV = 1.0       # slow-wave interference limit (40-sample moving average, mV)
 
 HDR_LEN = 0x278
 OFF_COUNT = 0x160
@@ -495,6 +512,65 @@ def analyse(d, ref):
     return res
 
 
+def _ang_dist(a, b):
+    return np.abs((np.asarray(a, float) - b + 180.0) % 360.0 - 180.0)
+
+
+def cluster_extent(phase, pol, cl):
+    """General phase range (start, width) of the cluster of polarity cl, or None.
+    Members: PD of that polarity whose +-OPP_NEIGHBOUR_DEG neighbourhood holds at least as
+    many PD of their own polarity as of the other. Range: first to last member, i.e. the
+    circle minus the largest empty gap between members."""
+    own, other = phase[pol == cl], phase[pol == -cl]
+    mem = [x for x in own
+           if (_ang_dist(own, x) <= OPP_NEIGHBOUR_DEG).sum() - 1 >= (_ang_dist(other, x) <= OPP_NEIGHBOUR_DEG).sum()]
+    if len(mem) < 2:
+        return None
+    m = np.sort(np.mod(mem, 360.0))
+    gaps = np.diff(np.r_[m, m[0] + 360.0])
+    g = int(np.argmax(gaps))
+    return float(m[(g + 1) % len(m)]), float(360.0 - gaps[g])
+
+
+def opposite_polarity(d, res):
+    """PD of the opposite polarity inside the general phase range of a cluster.
+    Returns (ranges, hits); ranges = {+1: (start, width) or None, -1: ...};
+    hits = list of dicts, clean ones are the opposite-polarity PD."""
+    sel = res["sel"]
+    ranges = {1: None, -1: None}
+    hits = []
+    if len(sel) < 4:
+        return ranges, hits
+    w, peak = d["w"], res["peak"]
+    phase = np.mod(res["phase"], 360.0)
+    pol = np.sign(peak)
+    for cl in (1, -1):
+        ranges[cl] = cluster_extent(phase[sel], pol[sel], cl)
+    for cl in (1, -1):
+        if ranges[cl] is None:
+            continue
+        st, wd = ranges[cl]
+        for i, k in enumerate(sel):
+            if pol[k] != -cl or np.mod(phase[k] - st, 360.0) > wd:
+                continue
+            x = w[k].astype(float) * 1e3
+            x = x - np.median(x[5:85])
+            f = x[95:106]
+            fs = float(f[np.argmax(np.abs(f))])
+            slow = np.abs(np.convolve(x, np.ones(40) / 40.0, "same"))[150:480].max()
+            if fs == 0 or np.sign(fs) != -cl or slow > OPP_MAX_SLOW_MV:
+                continue
+            lobe = max(float((-np.sign(fs) * f).max()), 0.0) / abs(fs)
+            hits.append(dict(pd=i + 1, k=int(k), phase=float(phase[k]), peak_mv=float(peak[k] * 1e3),
+                             first_mv=fs, cluster=cl, lobe=lobe, clean=lobe <= OPP_MAX_LOBE))
+    hits.sort(key=lambda h: h["pd"])
+    return ranges, hits
+
+
+def fmt_range(r):
+    return "" if r is None else "%.0f-%.0f" % (r[0], (r[0] + r[1]) % 360.0)
+
+
 # ----------------------------------------------------------------------------
 # Figure
 # ----------------------------------------------------------------------------
@@ -529,6 +605,22 @@ def make_figure(path, name, d, res, ref):
     q = sel[peak[sel] < 0]
     a.scatter(phase[p], peak[p], s=14, color="#d62728", label="+ve pulses (%d)" % len(p))
     a.scatter(phase[q], peak[q], s=14, color="#1f77b4", label="-ve pulses (%d)" % len(q))
+    for cl, r in (res.get("opp_ranges") or {}).items():
+        if r is None:
+            continue
+        col = "#d62728" if cl > 0 else "#1f77b4"
+        st, wd = r
+        for s0, s1 in ([(st, st + wd)] if st + wd <= 360 else [(st, 360), (0, st + wd - 360)]):
+            a.axvspan(s0, s1, color=col, alpha=.07)
+    opp = [h for h in res.get("opp_hits", []) if h["clean"]]
+    if opp:
+        a.scatter([h["phase"] for h in opp], [h["peak_mv"] for h in opp], s=160, facecolors="none",
+                  edgecolors="k", lw=1.8, zorder=5, label="opposite polarity (%d)" % len(opp))
+        for m, h in enumerate(sorted(opp, key=lambda h: h["phase"])):
+            dy = (12 + 11 * (m % 3)) * (1 if h["peak_mv"] > 0 else -1)
+            a.annotate("PD %d" % h["pd"], (h["phase"], h["peak_mv"]), xytext=(4, dy), textcoords="offset points",
+                       fontsize=7, fontweight="bold", ha="left", va="center",
+                       arrowprops=dict(arrowstyle="-", lw=.6), bbox=dict(boxstyle="round,pad=0.15", fc="white", ec="none"))
     a.set_xlim(0, 360)
     a.set_xticks(range(0, 361, 45))
     a.set_xlabel("corrected phase [deg]")
@@ -568,7 +660,9 @@ def make_figure(path, name, d, res, ref):
 LOG_FIELDS = ["processed_at", "file", "references", "pulses", "status", "frequency_hz", "frequency_source",
               "ti_frequency_hz", "ti_sd_hz", "locked_sync_hz", "sync_lost_windows_s", "phase_mode",
               "phi0_deg", "max_dev_from_lock_deg", "extracted", "extracted_pos", "extracted_neg", "pd_by_spike_pair", "pd_by_reference_match",
-              "pos_cluster_deg", "neg_cluster_deg", "second_spike_delay_us", "original_sync_field", "notes"]
+              "pos_cluster_deg", "neg_cluster_deg", "second_spike_delay_us",
+              "pos_cluster_range_deg", "neg_cluster_range_deg", "opposite_polarity", "opposite_polarity_pd",
+              "original_sync_field", "notes"]
 
 
 def fmt(v, nd=4):
@@ -604,6 +698,19 @@ def process_file(src, out_dir, ref_paths, make_fig=True):
     p = os.path.join(out_dir, name + "_sync_corrected.pd2")
     write_pd2(p, d, np.arange(d["n"]), res["phase"], res["f"])
     written.append(p)
+    ranges, hits = {1: None, -1: None}, []
+    try:
+        ranges, hits = opposite_polarity(d, res)
+    except Exception as err:   # the search must not stop the rectification
+        res["notes"].append("opposite-polarity search failed (%s)" % err)
+    res["opp_ranges"], res["opp_hits"] = ranges, hits
+    opp = [h for h in hits if h["clean"]]
+    p = os.path.join(out_dir, name + "_opposite_polarity.pd2")
+    if opp:
+        write_pd2(p, d, np.array(sorted(h["k"] for h in opp)), res["phase"], res["f"])
+        written.append(p)
+    elif os.path.exists(p):
+        os.remove(p)           # left over from an earlier run of the same file
     if make_fig:
         try:
             make_figure(os.path.join(out_dir, name + "_analysis.png"), name, d, res, ref)
@@ -621,13 +728,33 @@ def process_file(src, out_dir, ref_paths, make_fig=True):
                extracted=len(res["sel"]), extracted_pos=res["n_pos"], extracted_neg=res["n_neg"],
                pos_cluster_deg=fmt(res["cl_pos"], 0), neg_cluster_deg=fmt(res["cl_neg"], 0),
                second_spike_delay_us=fmt(res["sec_delay_us"], 2), pd_by_spike_pair=res["n_spike_pair"],
-               pd_by_reference_match=res["n_reference"], notes="; ".join(res["notes"]))
+               pd_by_reference_match=res["n_reference"],
+               pos_cluster_range_deg=fmt_range(ranges[1]), neg_cluster_range_deg=fmt_range(ranges[-1]),
+               opposite_polarity=len(opp),
+               opposite_polarity_pd=" ".join("PD%d@%.1f" % (h["pd"], h["phase"]) for h in opp),
+               notes="; ".join(res["notes"]))
+    row["_opp"] = ["PD %d/%d (pulse %d) at %.1f deg, first spike %+.2f mV, inside the %s cluster %s deg" % (
+        h["pd"], len(res["sel"]), h["k"] + 1, h["phase"], h["first_mv"], "positive" if h["cluster"] > 0 else "negative",
+        fmt_range(ranges[h["cluster"]])) for h in opp]
     return row
 
 
 def append_log(out_dir, row):
     path = os.path.join(out_dir, "rectifier_log.csv")
     new = not os.path.exists(path)
+    if not new:        # a log from an older version has other columns: keep it aside, start a new one
+        try:
+            with open(path, newline="") as fh:
+                head = next(csv.reader(fh), [])
+        except Exception:
+            head = LOG_FIELDS
+        if head != LOG_FIELDS:
+            old = os.path.join(out_dir, "rectifier_log_%s.csv" % datetime.now().strftime("%Y%m%d_%H%M%S"))
+            try:
+                os.replace(path, old)
+                new = True
+            except OSError:
+                pass
     with open(path, "a", newline="") as fh:
         wr = csv.DictWriter(fh, fieldnames=LOG_FIELDS, extrasaction="ignore")
         if new:
@@ -700,6 +827,14 @@ def scan(watch, out_dir, ref_path, state, pending, make_fig, settle_s):
                          row.get("frequency_hz", "-"), row.get("frequency_source", "-"), row.get("phase_mode", ""))
                 if row.get("sync_lost_windows_s"):
                     log.info("  %s: sync lost %s s - phase rectified", e, row["sync_lost_windows_s"])
+                if row.get("_opp"):
+                    log.info("  %s: %d opposite-polarity PD -> %s_opposite_polarity.pd2", e, len(row["_opp"]),
+                             os.path.splitext(e)[0])
+                    for line in row["_opp"]:
+                        log.info("      %s", line)
+                elif row.get("pos_cluster_range_deg") or row.get("neg_cluster_range_deg"):
+                    log.info("  %s: no opposite-polarity PD (clusters +%s / -%s deg)", e,
+                             row.get("pos_cluster_range_deg") or "-", row.get("neg_cluster_range_deg") or "-")
         except PD2Error as err:
             if "still copying" in str(err):
                 pending[e] = (sig, now)
@@ -724,7 +859,7 @@ def scan(watch, out_dir, ref_path, state, pending, make_fig, settle_s):
 # ----------------------------------------------------------------------------
 # Application: folders, settings, watcher thread
 # ----------------------------------------------------------------------------
-APP_NAME = "PD2 Rectifier"
+APP_NAME = "火眼金睛"
 FROZEN = getattr(sys, "frozen", False)
 
 
@@ -814,7 +949,7 @@ def setup_logging(out_dirs, extra_handler=None):
     fmt_ = logging.Formatter("%(asctime)s %(pair)s%(message)s", "%Y-%m-%d %H:%M:%S")
     hs = []
     for k, o in enumerate(out_dirs):
-        fh = logging.FileHandler(os.path.join(o, "rectifier.log"))
+        fh = logging.FileHandler(os.path.join(o, "rectifier.log"), encoding="utf-8")
         if len(out_dirs) > 1:
             fh.addFilter(_OnlyPair(k))
         hs.append(fh)
@@ -1097,6 +1232,8 @@ def gui(selftest=False):
     open2_btn.configure(command=lambda: open_out(out2_var))
     root.protocol("WM_DELETE_WINDOW", on_close)
     add_line("%s ready. Choose the folders and press Start watching." % APP_NAME)
+    add_line("PD of the opposite polarity inside a cluster's phase range are saved as <name>_opposite_polarity.pd2 "
+             "(corrected phase, no phase shift) and listed here.")
     add_line("Files from incoming folder 1 go to output folder 1, files from incoming folder 2 to output folder 2. "
              "Log lines are marked [1] or [2].")
     add_line("New .pd2 files are processed once they have finished copying. "

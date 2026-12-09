@@ -1,4 +1,4 @@
-HOW TO TURN THIS FOLDER INTO PD2Rectifier.exe
+HOW TO TURN THIS FOLDER INTO 火眼金睛.exe
 =============================================
 The .exe has to be built once on Windows. Afterwards it runs on any Windows PC
 with no Python. Choose ONE of the two routes.
@@ -17,8 +17,8 @@ ROUTE A - GitHub builds it for you (no Python anywhere)
   5. Open the "Actions" tab. The "Build Windows app" run starts by itself (about
      3-5 minutes). A green tick means the .exe was built and passed its self-check
      on the sample file tests\B1_086.pd2.
-  6. Click the run, scroll to "Artifacts", download "PD2Rectifier-windows" (a zip
-     containing PD2Rectifier.exe, README.txt and references\). Unzip it on any PC.
+  6. Click the run, scroll to "Artifacts", download "HuoYanJinJing-plain-windows" (a zip
+     containing 火眼金睛.exe, README.txt and references\). Unzip it on any PC.
   Every later change you commit rebuilds the .exe automatically.
 
 ROUTE B - build on one Windows PC that has Python 3.9+ (e.g. an IT or lab PC)

@@ -1,8 +1,11 @@
-PD2 RECTIFIER - Windows application
-===================================
+火眼金睛 (Huo Yan Jin Jing) - Windows application
+===================================================
+"Fiery eyes, golden pupils": Sun Wukong's true sight, which sees through every
+disguise. This program does the same for partial discharge - it picks the true PD
+out of the noise and rectifies the phase where the sync lock was lost.
 
-No Python or installation needed. Copy this folder anywhere (e.g. C:\PD2Rectifier)
-and double-click PD2Rectifier.exe.
+No Python or installation needed. Copy this folder anywhere (e.g. C:\HuoYanJinJing)
+and double-click 火眼金睛.exe.
 
 USING IT
   1. Incoming folder 1 - where new .pd2 files arrive.
@@ -19,17 +22,40 @@ USING IT
      "Open output 1" / "Open output 2" open the output folders.
 
   The folders and options are remembered. Tick "Start watching when opened" and
-  put a shortcut to PD2Rectifier.exe in the Startup folder (Win+R, type
+  put a shortcut to 火眼金睛.exe in the Startup folder (Win+R, type
   shell:startup) to have it watch automatically after every log-in.
 
 OUTPUT (per input file)
   <name>_PD_extracted.pd2     PD pulses only, corrected phase
   <name>_sync_corrected.pd2   every pulse, corrected phase
-  <name>_analysis.png         sync timeline, corrected PRPD, extracted waveforms
+  <name>_opposite_polarity.pd2  only when found: PD of the opposite polarity lying
+                              inside a cluster's phase range (corrected phase, no
+                              phase shift applied)
+  <name>_analysis.png         sync timeline, corrected PRPD (cluster ranges shaded,
+                              opposite-polarity PD circled), extracted waveforms
   Each output folder gets its own:
   rectifier_log.csv           one line per file: frequency and its source, sync-loss
                               windows, anchoring, counts, cluster phases, notes
   rectifier.log               running log, including any errors
+
+OPPOSITE-POLARITY PD
+  Each PD keeps the polarity it has on the PRPD (sign of its largest sample).
+  Cluster range: the general phase range of the positive and of the negative
+  cluster, taken from the PD whose +-20 deg neighbourhood holds at least as many
+  PD of their own polarity as of the other - from the first to the last of them,
+  with no extra margin. Shown in rectifier_log.csv as pos/neg_cluster_range_deg.
+  A PD inside a cluster's range is reported as opposite polarity when
+    - its PRPD polarity is opposite to the cluster,
+    - its first spike (at the trigger) is of that opposite polarity too,
+    - the lobe of the other sign next to the first spike is at most half its size
+      (pulses with two lobes of similar size are left out),
+    - it is not slow-wave interference.
+  They are listed in the log window and rectifier.log (PD number, pulse number,
+  phase, first spike) and counted in rectifier_log.csv (opposite_polarity,
+  opposite_polarity_pd). The PD number is the pulse's position in
+  <name>_PD_extracted.pd2, as PDProcessing shows it (e.g. 440/497).
+  Phases are the corrected phases with no phase shift: in PDProcessing set the
+  phase shift to 0 to see them at the same angles.
 
 PD RECOGNITION
   File names and numbers do not matter. Four reference waveforms are built in:
@@ -73,5 +99,5 @@ FIRST START
   - Start-up takes a few seconds while the program unpacks itself.
 
 COMMAND LINE (optional, no window)
-  PD2Rectifier.exe --watch C:\in --out C:\out [--watch2 C:\in2 --out2 C:\out2]
+  火眼金睛.exe --watch C:\in --out C:\out [--watch2 C:\in2 --out2 C:\out2]
                    [--once] [--refs C:\my_references] [--no-figures]
