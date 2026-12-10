@@ -28,40 +28,37 @@ USING IT
 OUTPUT (per input file)
   <name>_PD_extracted.pd2     PD pulses only, corrected phase
   <name>_sync_corrected.pd2   every pulse, corrected phase
-  <name>_opposite_polarity.pd2  only when found: PD of the opposite polarity lying
-                              inside a cluster's phase range (corrected phase, no
-                              phase shift applied)
-  <name>_analysis.png         sync timeline, corrected PRPD (cluster ranges shaded,
-                              opposite-polarity PD circled), extracted waveforms
+  <name>_positive_pair.pd2    positive PD + their negative counterpart 180 deg away
+  <name>_negative_pair.pd2    negative PD + their positive counterpart 180 deg away
+                              (the opposite polarity; see POLARITY PAIRS)
+  <name>_analysis.png         sync timeline, PRPD (halves A/B marked, negative
+                              pair drawn hollow), extracted waveforms
   Each output folder gets its own:
   rectifier_log.csv           one line per file: frequency and its source, sync-loss
                               windows, anchoring, counts, cluster phases, notes
   rectifier.log               running log, including any errors
 
-OPPOSITE-POLARITY PD
-  Each PD keeps the polarity it has on the PRPD (sign of its largest sample).
-  The clusters of each polarity are found separately: the phase ranges where
-  that polarity's PD are dense, from the cluster's first to its last pulse, with
-  no extra margin. A polarity can have several clusters, and a positive and a
-  negative cluster can sit at the same phase. Shown in rectifier_log.csv as
-  pos/neg_cluster_range_deg.
-  A PD is reported as opposite polarity when
-    - it lies inside a cluster of the other polarity, and not inside a cluster
-      of its own polarity (where both polarities form clusters at the same phase,
-      neither is counted as opposite),
-    - its first spike (at the trigger) is of its own polarity too,
-    - the lobe of the other sign next to the first spike is at most half its size
-      (pulses with two lobes of similar size are left out),
-    - it is not slow-wave interference.
-  They are listed in the log window and rectifier.log (PD number, pulse number,
-  phase, first spike) and counted in rectifier_log.csv (opposite_polarity,
-  opposite_polarity_pd). The PD number is the pulse's position in
-  <name>_PD_extracted.pd2, as PDProcessing shows it (e.g. 440/497).
-  Phases are never shifted. A file that stayed locked to the sync from start
-  to end keeps its recorded phase exactly; only files that lost the lock or
-  never locked are rectified.
-  Phases are the corrected phases with no phase shift: in PDProcessing set the
-  phase shift to 0 to see them at the same angles.
+POLARITY PAIRS
+  Each PD keeps the polarity it shows on the PRPD (sign of its largest sample).
+  The cycle is split into two halves 180 deg apart:
+    half A - centred on the main positive cluster (where positive PD are densest)
+    half B - the other half
+  Every PD of <name>_PD_extracted.pd2 goes into exactly one of two files:
+    <name>_positive_pair.pd2   positive PD in half A + negative PD in half B
+                               = the positive pulses and their negative
+                                 counterpart 180 deg away
+    <name>_negative_pair.pd2   negative PD in half A + positive PD in half B
+                               = the opposite polarity: negative pulses at the
+                                 phase of the positive cluster, and their
+                                 positive counterpart 180 deg away
+  A file with no pulses is not written. The log window, rectifier.log and
+  rectifier_log.csv give half A's range and how many PD went into each file.
+  Phases are never shifted: in PDProcessing, set the phase shift to 0 to see the
+  angles given in the log (any shift you set moves both halves together).
+  A file that stayed locked to the sync from start to end keeps its recorded
+  phase exactly; only files that lost the lock or never locked are rectified.
+  <name>_opposite_polarity.pd2 from earlier versions is removed when its file
+  is processed again.
 
 PD RECOGNITION
   File names and numbers do not matter. Four reference waveforms are built in:

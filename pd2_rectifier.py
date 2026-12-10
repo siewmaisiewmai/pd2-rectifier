@@ -25,22 +25,24 @@ For every new .pd2 file that lands in the watch folder, the programme:
   5. Writes, into the output folder:
         <name>_PD_extracted.pd2     PD pulses only, corrected phase
         <name>_sync_corrected.pd2   every pulse, corrected phase
-        <name>_opposite_polarity.pd2  PD of the opposite polarity inside a cluster
-                                      (only written when there are any; see 6.)
+        <name>_positive_pair.pd2    positive PD and their negative counterpart 180 deg away
+        <name>_negative_pair.pd2    negative PD and their positive counterpart 180 deg away
+                                    (see 6.)
         <name>_analysis.png         diagnostic figure (if matplotlib is installed)
      and appends one line per file to rectifier_log.csv.
-  6. Opposite-polarity search. Each PD is given the polarity it has on the PRPD
-     (sign of its largest sample). The clusters of each polarity are found
-     separately from the phases (a polarity can have several clusters, and a
-     positive and a negative cluster can sit at the same phase). A cluster's range
-     runs from its first to its last pulse, with no extra margin.
-     A PD lying inside a cluster of the other polarity - and not inside a cluster
-     of its own polarity - is reported if
-       - its first spike (around the trigger) is of its own (PRPD) polarity too,
-       - the opposite lobe next to that first spike is at most half its size
-         (pulses with two lobes of similar size are left out),
-       - it is not slow-wave interference.
-     These pulses keep their corrected phase (no phase shift is applied).
+  6. Polarity pairs. Each PD has the polarity it shows on the PRPD (sign of its
+     largest sample). The cycle is split into two halves 180 deg apart: half A is
+     centred on the main positive cluster (where positive PD are densest), half B
+     is the other half. Every PD goes into one of two files:
+       <name>_positive_pair.pd2  positive PD in half A + negative PD in half B
+                                 (the positive pulses and their negative
+                                 counterpart 180 deg away)
+       <name>_negative_pair.pd2  negative PD in half A + positive PD in half B
+                                 (the opposite polarity: negative pulses within
+                                 the positive cluster's phase, and their positive
+                                 counterpart 180 deg away)
+     Together they hold exactly the pulses of <name>_PD_extracted.pd2. A file with
+     no pulses is not written. No phase shift is applied.
 
 Waveforms and time stamps are copied unchanged. Only the phase column, the
 pulse count, the data-block length and the sync-frequency field are rewritten.
@@ -109,7 +111,7 @@ FULL_NCC_MIN = 0.70             # ... correlation >= 0.70 (upright or inverted)
 HP_SAMPLES = 15                 # high-pass: remove a 150 ns moving average
 NOISE_WINDOW = (5, 85)          # pre-trigger samples used for the noise level
 MIN_PD_FOR_TI = 4               # minimum PD pulses to try Ti
-METHOD_TAG = "|m5"              # stored with processed files; older results are redone
+METHOD_TAG = "|m6"              # stored with processed files; older results are redone
 TI_MAX_SD_HZ = 0.01         # Ti accepted if bootstrap sd <= this (when a lock exists)
 SEARCH_HALF_BAND_HZ = 0.5   # Ti search band around the instrument's own frequency
 JUMP_DEG = 12.0             # phase step between consecutive pulses = sync disturbance
@@ -117,14 +119,9 @@ JUMP_CLUSTER_GAP_S = 0.2    # jumps closer than this belong to one event
 FREE_RUN_SD_DEG = 0.2       # residual sd below this = free-running (perfectly linear)
 MIN_LOCK_PULSES = 3
 MIN_LOCK_SPAN_S = 0.3
-# opposite-polarity search
-OPP_NEIGHBOUR_DEG = 20.0    # neighbourhood for the density of a polarity's pulses
-OPP_CORE_FRAC = 0.10        # cluster core: density >= this fraction of the polarity's densest point
-OPP_CORE_MIN = 5            # ... and at least this many neighbours of the same polarity
-OPP_SPLIT_DEG = 20.0        # cores further apart than this are separate clusters
-OPP_GROW_DEG = 10.0         # a cluster's range reaches out to its pulses while steps are <= this
-OPP_MAX_LOBE = 0.5          # opposite lobe next to the first spike, as a fraction of it
-OPP_MAX_SLOW_MV = 1.0       # slow-wave interference limit (40-sample moving average, mV)
+# polarity pairs
+PAIR_NEIGHBOUR_DEG = 20.0   # neighbourhood used to find where the positive PD are densest
+PAIR_CENTRE_DEG = 45.0      # positive PD this close to the densest point set the centre of half A
 
 HDR_LEN = 0x278
 OFF_COUNT = 0x160
@@ -531,93 +528,36 @@ def _ang_dist(a, b):
     return np.abs((np.asarray(a, float) - b + 180.0) % 360.0 - 180.0)
 
 
-def polarity_clusters(phase, pol, cl):
-    """Phase ranges [(start, width), ...] of the clusters of polarity cl (a polarity can have several,
-    and a positive and a negative cluster can share the same phase).
-    Core: PD of that polarity with at least max(OPP_CORE_MIN, OPP_CORE_FRAC x the densest) PD of the
-    same polarity within +-OPP_NEIGHBOUR_DEG. Cores closer than OPP_SPLIT_DEG form one cluster, which
-    then takes in neighbouring PD of its polarity while the step is <= OPP_GROW_DEG, so the range runs
-    from the cluster's first to its last pulse with no extra margin."""
-    own = np.sort(np.mod(phase[pol == cl], 360.0))
-    if len(own) < OPP_CORE_MIN:
-        return []
-    cnt = np.array([(_ang_dist(own, x) <= OPP_NEIGHBOUR_DEG).sum() - 1 for x in own])
-    core = own[cnt >= max(OPP_CORE_MIN, OPP_CORE_FRAC * cnt.max())]
-    if len(core) == 0:
-        return []
-    gaps = np.diff(np.r_[core, core[0] + 360.0])
-    if (gaps <= OPP_SPLIT_DEG).all():
-        return [(0.0, 360.0)]
-    g0 = int(np.argmax(gaps))
-    order = np.r_[core[g0 + 1:], core[:g0 + 1] + 360.0]
-    arcs, s0, e0 = [], order[0], order[0]
-    for x in order[1:]:
-        if x - e0 > OPP_SPLIT_DEG:
-            arcs.append((s0, e0))
-            s0 = x
-        e0 = x
-    arcs.append((s0, e0))
-    ext = np.r_[own - 360.0, own, own + 360.0, own + 720.0]
-    out = []
-    for s0, e0 in arcs:
-        while True:
-            c = ext[(ext < s0) & (ext >= s0 - OPP_GROW_DEG)]
-            if not len(c):
-                break
-            s0 = c.min()
-        while True:
-            c = ext[(ext > e0) & (ext <= e0 + OPP_GROW_DEG)]
-            if not len(c):
-                break
-            e0 = c.max()
-        out.append((float(np.mod(s0, 360.0)), float(min(e0 - s0, 360.0))))
+def polarity_pairs(res):
+    """Split the PD into the positive pair and the negative pair (see 6. above).
+    Returns dict(centre=deg or None, pos_pair=[pulse indices], neg_pair=[...], counts)."""
+    sel = np.asarray(res["sel"])
+    out = dict(centre=None, pos_pair=[], neg_pair=[], a_pos=0, a_neg=0, b_pos=0, b_neg=0)
+    if len(sel) == 0:
+        return out
+    phase = np.mod(res["phase"][sel], 360.0)
+    pol = np.sign(res["peak"][sel])
+    pos = phase[pol > 0]
+    if len(pos):
+        cnt = np.array([(_ang_dist(pos, x) <= PAIR_NEIGHBOUR_DEG).sum() for x in pos])
+        peak_at = pos[int(np.argmax(cnt))]
+        near = pos[_ang_dist(pos, peak_at) <= PAIR_CENTRE_DEG]
+        c = float(np.mod(np.degrees(np.angle(np.exp(1j * np.radians(near)).mean())), 360.0))
+    else:   # no positive PD: centre half A opposite the negative PD
+        neg = phase[pol < 0]
+        c = float(np.mod(np.degrees(np.angle(np.exp(1j * np.radians(neg)).mean())) + 180.0, 360.0))
+    in_a = _ang_dist(phase, c) <= 90.0
+    pos_pair = (in_a & (pol > 0)) | (~in_a & (pol < 0))
+    out.update(centre=c, pos_pair=sel[pos_pair].tolist(), neg_pair=sel[~pos_pair].tolist(),
+               a_pos=int((in_a & (pol > 0)).sum()), a_neg=int((in_a & (pol < 0)).sum()),
+               b_pos=int((~in_a & (pol > 0)).sum()), b_neg=int((~in_a & (pol < 0)).sum()))
     return out
 
 
-def _in_ranges(x, ranges):
-    return any(np.mod(x - st, 360.0) <= wd for st, wd in ranges)
-
-
-def opposite_polarity(d, res):
-    """PD of one polarity inside a cluster of the other polarity, where no cluster of their own
-    polarity lies. Returns (ranges, hits); ranges = {+1: [(start, width), ...], -1: [...]};
-    hits = list of dicts, the clean ones are the opposite-polarity PD."""
-    sel = res["sel"]
-    ranges = {1: [], -1: []}
-    hits = []
-    if len(sel) < 4:
-        return ranges, hits
-    w, peak = d["w"], res["peak"]
-    phase = np.mod(res["phase"], 360.0)
-    pol = np.sign(peak)
-    for cl in (1, -1):
-        ranges[cl] = polarity_clusters(phase[sel], pol[sel], cl)
-    for i, k in enumerate(sel):
-        p = pol[k]
-        if p == 0 or not _in_ranges(phase[k], ranges[-p]) or _in_ranges(phase[k], ranges[p]):
-            continue
-        x = w[k].astype(float) * 1e3
-        x = x - np.median(x[5:85])
-        f = x[95:106]
-        fs = float(f[np.argmax(np.abs(f))])
-        slow = np.abs(np.convolve(x, np.ones(40) / 40.0, "same"))[150:480].max()
-        if fs == 0 or np.sign(fs) != p or slow > OPP_MAX_SLOW_MV:
-            continue
-        lobe = max(float((-np.sign(fs) * f).max()), 0.0) / abs(fs)
-        rng = next(r for r in ranges[-p] if np.mod(phase[k] - r[0], 360.0) <= r[1])
-        hits.append(dict(pd=i + 1, k=int(k), phase=float(phase[k]), peak_mv=float(peak[k] * 1e3),
-                         first_mv=fs, cluster=-int(p), range=rng, lobe=lobe, clean=lobe <= OPP_MAX_LOBE))
-    return ranges, hits
-
-
-def fmt_range(r):
-    if r is None:
-        return ""
-    if isinstance(r, list):
-        return " ".join(fmt_range(x) for x in r)
-    if r[1] >= 360.0:
-        return "0-360"
-    return "%.0f-%.0f" % (r[0], (r[0] + r[1]) % 360.0)
+def half_range(c, half):
+    """'start-end' of half A (half=0) or B (half=1) around centre c."""
+    s0 = np.mod(c - 90.0 + 180.0 * half, 360.0)
+    return "%.0f-%.0f" % (s0, np.mod(s0 + 180.0, 360.0))
 
 
 # ----------------------------------------------------------------------------
@@ -650,26 +590,29 @@ def make_figure(path, name, d, res, ref):
     a = ax[1]
     if len(t) > 200:
         a.hist2d(phase, peak, bins=[180, 120], cmap="Greys", norm=LogNorm())
-    p = sel[peak[sel] > 0]
-    q = sel[peak[sel] < 0]
-    a.scatter(phase[p], peak[p], s=14, color="#d62728", label="+ve pulses (%d)" % len(p))
-    a.scatter(phase[q], peak[q], s=14, color="#1f77b4", label="-ve pulses (%d)" % len(q))
-    ylo, yhi = a.get_ylim()
-    for cl, rl in (res.get("opp_ranges") or {}).items():
-        col = "#d62728" if cl > 0 else "#1f77b4"
-        for st, wd in rl:     # shade the cluster's half of the plot: positive above zero, negative below
-            for s0, s1 in ([(st, st + wd)] if st + wd <= 360 else [(st, 360), (0, st + wd - 360)]):
-                a.fill_between([s0, s1], 0, yhi if cl > 0 else ylo, color=col, alpha=.08, lw=0)
-    a.set_ylim(ylo, yhi)
-    opp = [h for h in res.get("opp_hits", []) if h["clean"]]
-    if opp:
-        a.scatter([h["phase"] for h in opp], [h["peak_mv"] for h in opp], s=160, facecolors="none",
-                  edgecolors="k", lw=1.8, zorder=5, label="opposite polarity (%d)" % len(opp))
-        for m, h in enumerate(sorted(opp, key=lambda h: h["phase"]) if len(opp) <= 6 else []):   # many: see the log
-            dy = (12 + 11 * (m % 3)) * (1 if h["peak_mv"] > 0 else -1)
-            a.annotate("PD %d" % h["pd"], (h["phase"], h["peak_mv"]), xytext=(4, dy), textcoords="offset points",
-                       fontsize=7, fontweight="bold", ha="left", va="center",
-                       arrowprops=dict(arrowstyle="-", lw=.6), bbox=dict(boxstyle="round,pad=0.15", fc="white", ec="none"))
+    pr = res.get("pairs") or {}
+    in_neg = np.isin(sel, pr.get("neg_pair", []))
+    p = sel[(peak[sel] > 0) & ~in_neg]
+    q = sel[(peak[sel] < 0) & ~in_neg]
+    a.scatter(phase[p], peak[p], s=14, color="#d62728", label="positive pair: +ve (%d)" % len(p))
+    a.scatter(phase[q], peak[q], s=14, color="#1f77b4", label="positive pair: -ve (%d)" % len(q))
+    p2 = sel[(peak[sel] > 0) & in_neg]
+    q2 = sel[(peak[sel] < 0) & in_neg]
+    if len(p2) + len(q2):   # negative pair: hollow markers
+        a.scatter(phase[p2], peak[p2], s=22, facecolors="none", edgecolors="#d62728", lw=1.1,
+                  label="negative pair: +ve (%d)" % len(p2))
+        a.scatter(phase[q2], peak[q2], s=22, facecolors="none", edgecolors="#1f77b4", lw=1.1,
+                  label="negative pair: -ve (%d)" % len(q2))
+    pr = res.get("pairs")
+    if pr and pr["centre"] is not None:
+        ylo, yhi = a.get_ylim()
+        c = pr["centre"]
+        for b in (c - 90.0, c + 90.0):
+            a.axvline(np.mod(b, 360.0), color="k", lw=.8, ls="--")
+        for half, lab in ((0, "half A"), (1, "half B")):
+            a.text(np.mod(c + 180.0 * half, 360.0), yhi * 0.93, lab, ha="center", va="top", fontsize=8,
+                   bbox=dict(boxstyle="round,pad=0.2", fc="white", ec="none", alpha=.8))
+        a.set_ylim(ylo, yhi)
     a.set_xlim(0, 360)
     a.set_xticks(range(0, 361, 45))
     a.set_xlabel("phase [deg]" if res.get("write_f", 1) is None else "corrected phase [deg]")
@@ -710,7 +653,7 @@ LOG_FIELDS = ["processed_at", "file", "references", "pulses", "status", "frequen
               "ti_frequency_hz", "ti_sd_hz", "locked_sync_hz", "sync_lost_windows_s", "phase_mode",
               "phi0_deg", "max_dev_from_lock_deg", "extracted", "extracted_pos", "extracted_neg", "pd_by_spike_pair", "pd_by_reference_match",
               "pos_cluster_deg", "neg_cluster_deg", "second_spike_delay_us",
-              "pos_cluster_range_deg", "neg_cluster_range_deg", "opposite_polarity", "opposite_polarity_pd",
+              "half_a_deg", "positive_pair", "negative_pair", "neg_pair_detail",
               "original_sync_field", "notes"]
 
 
@@ -747,19 +690,22 @@ def process_file(src, out_dir, ref_paths, make_fig=True):
     p = os.path.join(out_dir, name + "_sync_corrected.pd2")
     write_pd2(p, d, np.arange(d["n"]), res["phase"], res.get("write_f", res["f"]))
     written.append(p)
-    ranges, hits = {1: [], -1: []}, []
+    pr = dict(centre=None, pos_pair=[], neg_pair=[], a_pos=0, a_neg=0, b_pos=0, b_neg=0)
     try:
-        ranges, hits = opposite_polarity(d, res)
-    except Exception as err:   # the search must not stop the rectification
-        res["notes"].append("opposite-polarity search failed (%s)" % err)
-    res["opp_ranges"], res["opp_hits"] = ranges, hits
-    opp = [h for h in hits if h["clean"]]
-    p = os.path.join(out_dir, name + "_opposite_polarity.pd2")
-    if opp:
-        write_pd2(p, d, np.array(sorted(h["k"] for h in opp)), res["phase"], res.get("write_f", res["f"]))
-        written.append(p)
-    elif os.path.exists(p):
-        os.remove(p)           # left over from an earlier run of the same file
+        pr = polarity_pairs(res)
+    except Exception as err:   # must not stop the rectification
+        res["notes"].append("polarity pairs not found (%s)" % err)
+    res["pairs"] = pr
+    old = os.path.join(out_dir, name + "_opposite_polarity.pd2")
+    if os.path.exists(old):
+        os.remove(old)         # output of an earlier version, replaced by the two pair files
+    for key, tag in (("pos_pair", "_positive_pair.pd2"), ("neg_pair", "_negative_pair.pd2")):
+        p = os.path.join(out_dir, name + tag)
+        if pr[key]:
+            write_pd2(p, d, np.array(sorted(pr[key])), res["phase"], res.get("write_f", res["f"]))
+            written.append(p)
+        elif os.path.exists(p):
+            os.remove(p)       # left over from an earlier run of the same file
     if make_fig:
         try:
             make_figure(os.path.join(out_dir, name + "_analysis.png"), name, d, res, ref)
@@ -778,13 +724,21 @@ def process_file(src, out_dir, ref_paths, make_fig=True):
                pos_cluster_deg=fmt(res["cl_pos"], 0), neg_cluster_deg=fmt(res["cl_neg"], 0),
                second_spike_delay_us=fmt(res["sec_delay_us"], 2), pd_by_spike_pair=res["n_spike_pair"],
                pd_by_reference_match=res["n_reference"],
-               pos_cluster_range_deg=fmt_range(ranges[1]), neg_cluster_range_deg=fmt_range(ranges[-1]),
-               opposite_polarity=len(opp),
-               opposite_polarity_pd=" ".join("PD%d@%.1f" % (h["pd"], h["phase"]) for h in opp),
+               half_a_deg="" if pr["centre"] is None else half_range(pr["centre"], 0),
+               positive_pair=len(pr["pos_pair"]), negative_pair=len(pr["neg_pair"]),
+               neg_pair_detail="%d neg in A, %d pos in B" % (pr["a_neg"], pr["b_pos"]),
                notes="; ".join(res["notes"]))
-    row["_opp"] = ["PD %d/%d (pulse %d) at %.1f deg, first spike %+.2f mV, inside the %s cluster %s deg" % (
-        h["pd"], len(res["sel"]), h["k"] + 1, h["phase"], h["first_mv"], "positive" if h["cluster"] > 0 else "negative",
-        fmt_range(h["range"])) for h in opp]
+    if pr["centre"] is not None:
+        n_pd = len(res["sel"])
+        row["_pairs"] = [
+            "half A %s deg (main positive cluster), half B %s deg" % (half_range(pr["centre"], 0),
+                                                                        half_range(pr["centre"], 1)),
+            "positive pair: %d of %d PD (%d positive in A + %d negative in B)%s" % (
+                len(pr["pos_pair"]), n_pd, pr["a_pos"], pr["b_neg"],
+                " -> %s_positive_pair.pd2" % name if pr["pos_pair"] else ""),
+            "negative pair: %d of %d PD (%d negative in A + %d positive in B)%s" % (
+                len(pr["neg_pair"]), n_pd, pr["a_neg"], pr["b_pos"],
+                " -> %s_negative_pair.pd2" % name if pr["neg_pair"] else " - no file")]
     return row
 
 
@@ -906,14 +860,8 @@ def scan(watch, out_dir, ref_path, state, pending, make_fig, settle_s):
                          row.get("frequency_hz", "-"), row.get("frequency_source", "-"), row.get("phase_mode", ""))
                 if row.get("sync_lost_windows_s"):
                     log.info("  %s: sync lost %s s - phase rectified", e, row["sync_lost_windows_s"])
-                if row.get("_opp"):
-                    log.info("  %s: %d opposite-polarity PD -> %s_opposite_polarity.pd2", e, len(row["_opp"]),
-                             os.path.splitext(e)[0])
-                    for line in row["_opp"]:
-                        log.info("      %s", line)
-                elif row.get("pos_cluster_range_deg") or row.get("neg_cluster_range_deg"):
-                    log.info("  %s: no opposite-polarity PD (clusters +%s / -%s deg)", e,
-                             row.get("pos_cluster_range_deg") or "-", row.get("neg_cluster_range_deg") or "-")
+                for line in row.get("_pairs", []):
+                    log.info("  %s: %s", e, line)
         except PD2Error as err:
             if "still copying" in str(err):
                 pending[e] = (sig, now)
@@ -1334,8 +1282,8 @@ def gui(selftest=False):
     open2_btn.configure(command=lambda: open_out(out2_var))
     root.protocol("WM_DELETE_WINDOW", on_close)
     add_line("%s ready. Choose the folders and press Start watching." % APP_NAME)
-    add_line("PD of the opposite polarity inside a cluster's phase range are saved as <name>_opposite_polarity.pd2 "
-             "(corrected phase, no phase shift) and listed here.")
+    add_line("Each file also gives <name>_positive_pair.pd2 (positive PD + negative counterpart 180 deg away) and "
+             "<name>_negative_pair.pd2 (negative PD + positive counterpart 180 deg away). No phase shift.")
     add_line("Files from incoming folder 1 go to output folder 1, files from incoming folder 2 to output folder 2. "
              "Log lines are marked [1] or [2].")
     add_line("New .pd2 files are processed once they have finished copying. "
