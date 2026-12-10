@@ -788,7 +788,25 @@ def process_file(src, out_dir, ref_paths, make_fig=True):
     return row
 
 
+def _retry(action, what, tries=8):
+    """Run action(), retrying when Windows reports the file as in use (Dropbox, OneDrive, antivirus or an
+    open Excel window hold files briefly while syncing or scanning). Waits up to ~13 s in total."""
+    delay = 0.1
+    for i in range(tries):
+        try:
+            return action()
+        except OSError:
+            if i == tries - 1:
+                raise
+            time.sleep(delay)
+            delay = min(delay * 2, 4.0)
+
+
 def append_log(out_dir, row):
+    _retry(lambda: _append_log(out_dir, row), "rectifier_log.csv")
+
+
+def _append_log(out_dir, row):
     path = os.path.join(out_dir, "rectifier_log.csv")
     new = not os.path.exists(path)
     if not new:        # a log from an older version has other columns: keep it aside, start a new one
@@ -822,10 +840,15 @@ def load_state(out_dir):
 def save_state(out_dir, state):
     p = os.path.join(out_dir, ".rectifier_state.json")
     tmp = p + ".tmp"
-    json.dump(state, open(tmp, "w"), indent=1)
-    os.replace(tmp, p)
+
+    def write():
+        with open(tmp, "w") as fh:
+            json.dump(state, fh, indent=1)
+        os.replace(tmp, p)
+    _retry(write, ".rectifier_state.json")
 
 
+UNSAVED = set()   # output folders whose state could not be written yet (retried on every pass)
 FAILED = {}   # files that failed in this run (retried after a restart or when they change)
 
 
@@ -844,6 +867,13 @@ def scan(watch, out_dir, ref_path, state, pending, make_fig, settle_s):
     """One pass over the watch folder. A file is processed once its size and
     modification time have not changed for settle_s seconds."""
     now = time.time()
+    if out_dir in UNSAVED:
+        try:
+            save_state(out_dir, state)
+            UNSAVED.discard(out_dir)
+            log.info("  .rectifier_state.json updated")
+        except OSError:
+            pass
     try:
         entries = sorted(e for e in os.listdir(watch) if e.lower().endswith(".pd2"))
     except FileNotFoundError:
@@ -895,14 +925,23 @@ def scan(watch, out_dir, ref_path, state, pending, make_fig, settle_s):
             log.exception("  %s: unexpected error", e)
             row = dict(processed_at=datetime.now().isoformat(timespec="seconds"), file=e, status="error",
                        notes=repr(err))
-        append_log(out_dir, row)
+        try:
+            append_log(out_dir, row)
+        except OSError as err:
+            log.warning("  %s: could not add the line to rectifier_log.csv (%s) - the file may be open in Excel "
+                        "or held by Dropbox; the outputs are written", e, err)
         pending.pop(e, None)
         if row.get("status") == "error":
             FAILED[src] = sig        # not remembered: retried after a restart
             continue
         FAILED.pop(src, None)
         state[e] = sig + row.get("_state", "")
-        save_state(out_dir, state)
+        try:
+            save_state(out_dir, state)
+            UNSAVED.discard(out_dir)
+        except OSError as err:   # remembered in memory; written on the next pass
+            UNSAVED.add(out_dir)
+            log.warning("  could not update .rectifier_state.json (%s) - will try again shortly", err)
 
 
 # ----------------------------------------------------------------------------
@@ -1058,7 +1097,11 @@ def watch_loop(pairs, ref_paths, stop_event, make_fig=True, interval=5.0, settle
                 if stop_event.is_set():
                     break
                 _CURRENT_PAIR["idx"] = k
-                scan(sl["watch"], sl["out"], ref_paths, sl["state"], sl["pending"], make_fig, 0 if once else settle)
+                try:
+                    scan(sl["watch"], sl["out"], ref_paths, sl["state"], sl["pending"], make_fig,
+                         0 if once else settle)
+                except Exception:   # never let one problem end the watching
+                    log.exception("unexpected problem while scanning %s - watching continues", sl["watch"])
             _CURRENT_PAIR["idx"] = None
             if once or stop_event.is_set():
                 break
@@ -1135,6 +1178,10 @@ def gui(selftest=False):
     status_var = tk.StringVar(value="Stopped")
     worker = {"thread": None, "stop": None}
 
+    def _thread_error(args):   # an error that ends the watcher is written to rectifier.log, not lost
+        log.error("watching ended by an error", exc_info=(args.exc_type, args.exc_value, args.exc_traceback))
+    threading.excepthook = _thread_error
+
     frm = tk.Frame(root, padx=10, pady=8)
     frm.pack(fill="x")
 
@@ -1200,6 +1247,11 @@ def gui(selftest=False):
         if th is not None and not th.is_alive():
             worker["thread"] = None
             set_running(False)
+            if worker["stop"] is not None and not worker["stop"].is_set():
+                add_line("%s  watching ended unexpectedly - restarting in 10 s (see rectifier.log)"
+                         % datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+                status_var.set("Restarting…")
+                root.after(10000, lambda: (worker["thread"] is None and not worker.get("user_stopped")) and start())
         root.after(300, poll)
 
     def set_running(on):
@@ -1249,11 +1301,12 @@ def gui(selftest=False):
         stop = threading.Event()
         th = threading.Thread(target=watch_loop, args=(pairs, ref_path, stop, bool(fig_var.get())),
                               daemon=True)
-        worker.update(thread=th, stop=stop)
+        worker.update(thread=th, stop=stop, user_stopped=False)
         th.start()
         set_running(True)
 
     def stop():
+        worker["user_stopped"] = True
         if worker["stop"] is not None:
             worker["stop"].set()
             status_var.set("Stopping…")
