@@ -61,22 +61,32 @@ POLARITY PAIRS
   is processed again.
 
 PD RECOGNITION
-  File names and numbers do not matter. Four reference waveforms are built in:
-  B1_083 (gis_B1_waveform), TF_B1, TF_B2 and TF_B3. A pulse, upright or inverted
-  (either polarity), counts as PD when EITHER test passes:
+  File names and numbers do not matter. 25 reference waveforms are built in
+  (folder "references"; the same waveform under two names is used once):
+    B1_083 (gis_B1_waveform)
+    LN75MVA TF1  GIS B1/B2/B3 and TF B1/B2/B3, two of each (__1, __2)
+    LN75MVA TF2  GIS Y1/Y2 and TF Y1/Y2, two of each
+    TampsAve10 TF4  GIS B1, GIS B3, TF B1, TF B2, TF B3
+  (the earlier TF_B1/TF_B2/TF_B3 are the same as LN75MVA TF1 TF B1/B2/B3 __1).
+  They cover both families seen so far: second spike about 1.2 us after the
+  first (LN75MVA TF1, B1_083) and about 0.5 us after it (LN75MVA TF2,
+  TampsAve10), with the second spike upright or inverted.
+  A pulse, upright or inverted (either polarity), counts as PD when EITHER test
+  passes:
 
-  A) Spike pair - the emphasis:
-    - its FIRST SHARP SPIKE has the shape of a reference spike, clearly above the
-      noise, and
-    - it is followed by a SMALLER SPIKE (in the main spike's polarity, no taller
-      than the main spike) that stands out: taller than anything between it and
-      the main spike and than anything in the 1 us after it - at ANY distance
-      (0.3 us or more) after the main spike, and
+  A) Spike pair - the emphasis, open to variations of the second spike:
+    - its FIRST SHARP SPIKE has the shape of one of the reference spikes,
+      clearly above the noise, and
+    - it is followed by a SMALLER sharp SPIKE of EITHER polarity (no taller than
+      the main spike) that stands out: taller than anything between it and the
+      main spike and than anything in the 1 us after it - at ANY distance of
+      0.3 us or more after the main spike (no upper limit; the references have
+      about 0.5 us and 1.2 us), and
     - apart from that second spike, the main spike settles instead of ringing on
-      (continuous ringing = interference). On a noisy background the settling is
-      judged against the pre-trigger noise, for clear spike pairs only.
+      (continuous ringing = interference). On a noisy background the settling
+      is judged against the pre-trigger noise, for clear spike pairs only.
   B) Reference match - the 0.8-3.2 us waveform matches one of the reference
-     waveforms (correlation >= 0.70).
+     waveforms (correlation >= 0.70, upright or inverted).
 
   The log reports how many PD each test found and the typical distance between
   the two spikes. To add reference waveforms, put their .txt files (500 samples at

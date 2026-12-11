@@ -9,7 +9,8 @@ For every new .pd2 file that lands in the watch folder, the programme:
         at any distance by a SMALLER SPIKE that stands out from its
         surroundings (pulses that ring on like interference are rejected);
      B) reference match - the 0.8-3.2 us waveform matches a reference waveform.
-     References built in: B1_083 (gis_B1_waveform), TF_B1, TF_B2, TF_B3.
+     References built in: 25 waveforms - B1_083 (gis_B1_waveform), LN75MVA TF1
+     (B1-B3) and TF2 (Y1, Y2), TampsAve10 TF4 (B1-B3).
      File names and numbers play no part.
   2. Reconstructs the supply frequency from the times between those pulses (Ti).
      If Ti is too uncertain (fewer than 4 PD or bootstrap sd > 0.01 Hz) and the
@@ -56,7 +57,8 @@ Usage
     火眼金睛.exe ... --once              process what is there, then exit
     火眼金睛.exe ... --refs FOLDER       add extra reference waveforms (optional)
 
-Reference waveforms built in: gis_B1_waveform (B1_083), TF_B1, TF_B2, TF_B3.
+Reference waveforms built in: 25 - gis_B1_waveform (B1_083), LN75MVA_TF1_*, LN75MVA_TF2_*,
+TampsAve10_TF4_* (see the references folder).
 More can be added from a folder in the window or with --refs (two columns, time
 and amplitude, one header line, 500 samples at 10 ns).
 
@@ -65,6 +67,7 @@ From source: Python 3.8+, numpy, matplotlib (optional, figures), tkinter (window
 
 import argparse
 import csv
+import hashlib
 import json
 import logging
 import os
@@ -90,12 +93,14 @@ MAIN_SEARCH = 6                 # main peak searched within +/- 60 ns of the tri
 MAIN_NCC_MIN = 0.80             # main spike shape match to any reference spike (|correlation|)
 MAIN_SNR_MIN = 5.0              # main spike height (raw) >= 5 x pre-trigger noise rms
 SEC_MIN_DELAY = 30              # second spike at least 0.3 us after the main spike, no upper limit
+                                # (0.2 us was tried: the extra pulses were mostly not phase-locked)
 SEC_NCC_MIN = 0.60              # second spike must be a sharp spike (either polarity)
 SEC_SNR_MIN = 3.0               # second spike above noise (high-passed)
-SEC_RATIO_MAX = 1.00            # "smaller": the second spike's lobe in the main spike's polarity
+SEC_RATIO_MAX = 1.00            # "smaller": the second spike's largest lobe, of either polarity,
                                 # is no taller than the main spike (raw waveform)
 SEC_STANDOUT = 1.2              # second spike >= 1.2 x anything between it and the main spike and
                                 # anything in the 1 us after it (a distinct spike, not a ringing cycle)
+SEC_AFTER_SHARE = 1.0           # share of later spikes counted against the second spike (0.85 was tried: more noise)
 SEC_BODY = (6, 8)               # samples before/after the second spike that belong to the spike itself
 SEC_AFTER = 100                 # look 1 us past the second spike
 MAIN_SETTLE = 15                # first 150 ns after the main peak belong to the main spike
@@ -256,6 +261,8 @@ def detect_pd(w, refs, chunk=2000):
     out["pos"] = np.zeros(n, int)
     out["sec_delay"] = np.full(n, np.nan)
     out["full_ref"] = np.zeros(n, int)
+    out["main_ref"] = np.zeros(n, int)
+    out["sec_ratio_abs"] = np.zeros(n)
     idx = np.arange(L)
     b_pre, b_post = SEC_BODY
     na, nb = NOISE_WINDOW
@@ -265,14 +272,17 @@ def detect_pd(w, refs, chunk=2000):
         r = np.arange(m)
         # first sharp spike: best match to any reference spike, either polarity
         best = np.zeros(m)
+        bref = np.zeros(m, int)
         pos = np.full(m, TRIGGER_SAMPLE)
         for p in range(TRIGGER_SAMPLE - MAIN_SEARCH, TRIGGER_SAMPLE + MAIN_SEARCH + 1):
             seg = x[:, p - MAIN_PRE:p + MAIN_POST]
             seg = seg - seg.mean(1, keepdims=True)
             c = (seg @ mt.T) / (np.linalg.norm(seg, axis=1)[:, None] + 1e-12)
-            cm = c[r, np.argmax(np.abs(c), 1)]
+            ck = np.argmax(np.abs(c), 1)
+            cm = c[r, ck]
             u = np.abs(cm) > np.abs(best)
             best[u] = cm[u]
+            bref[u] = ck[u]
             pos[u] = p
         sgn = np.where(best < 0, -1.0, 1.0)
         base = np.median(x[:, na:nb], 1)
@@ -297,7 +307,8 @@ def detect_pd(w, refs, chunk=2000):
         before[:, b_pre:] = pref[:, :L - b_pre]
         ap = np.pad(a, ((0, 0), (0, SEC_AFTER + 1)))
         after = swv(ap, SEC_AFTER - b_post + 1, axis=1).max(2)[:, b_post:b_post + L]
-        standout = a / np.maximum(np.maximum(before, after), 3.0 * noise_hp[:, None])
+        # a later spike of a burst may be nearly as large as the second spike (SEC_AFTER_SHARE)
+        standout = a / np.maximum(np.maximum(before, SEC_AFTER_SHARE * after), 3.0 * noise_hp[:, None])
         local = a >= np.maximum(np.roll(a, 1, 1), np.roll(a, -1, 1))
         ok = ((idx[None, :] >= pos[:, None] + SEC_MIN_DELAY) & (idx[None, :] < L - b_post)
               & local & (np.abs(nc) >= SEC_NCC_MIN))
@@ -305,7 +316,8 @@ def detect_pd(w, refs, chunk=2000):
         j = np.argmax(score, 1)
         has = score[r, j] > 0
         body = x[r[:, None], np.clip(j[:, None] + np.arange(-b_pre, b_post + 1)[None, :], 0, L - 1)] - base[:, None]
-        sec_raw = np.max(body * sgn[:, None], 1)
+        sec_raw = np.max(body * sgn[:, None], 1)        # lobe in the main spike's polarity
+        sec_abs = np.max(np.abs(body), 1)               # largest lobe, either polarity
         # ringing after the main spike, second spike left out
         ri = np.clip(pos[:, None] + np.arange(*RING_WINDOW)[None, :], 0, L - 1)
         keep = ~((ri >= j[:, None] - 8) & (ri <= j[:, None] + 10))
@@ -328,6 +340,8 @@ def detect_pd(w, refs, chunk=2000):
         out["main_snr"][sl] = main_raw / noise_raw
         out["sec_snr"][sl] = np.where(has, a[r, j] / noise_hp, 0.0)
         out["sec_ratio"][sl] = np.where(has, sec_raw / np.maximum(main_raw, 1e-12), 9.0)
+        out["sec_ratio_abs"][sl] = np.where(has, sec_abs / np.maximum(main_raw, 1e-12), 9.0)
+        out["main_ref"][sl] = bref
         out["sec_standout"][sl] = score[r, j]
         out["sec_ncc"][sl] = nc[r, j]
         out["sec_delay"][sl] = np.where(has, (j - pos) * 0.01, np.nan)
@@ -339,8 +353,12 @@ def detect_pd(w, refs, chunk=2000):
     noisy_ok = ((out["ring_bg"] <= RING_BG_MAX) & (out["main_snr"] >= RING_BG_MAIN_SNR)
                 & (out["sec_snr"] >= RING_BG_SEC_SNR) & (np.abs(out["sec_ncc"]) >= RING_BG_SEC_NCC))
     out["by_spike_pair"] = ((np.abs(out["main_ncc"]) >= MAIN_NCC_MIN) & (out["main_snr"] >= MAIN_SNR_MIN)
-                            & (out["sec_snr"] >= SEC_SNR_MIN) & (out["sec_ratio"] > 0)
-                            & (out["sec_ratio"] <= SEC_RATIO_MAX) & (out["sec_standout"] >= SEC_STANDOUT)
+                            & (out["sec_snr"] >= SEC_SNR_MIN)
+                            # the second spike is smaller: in the main spike's polarity (as before), or
+                            # in its largest lobe of either polarity (second spike of opposite polarity)
+                            & (((out["sec_ratio"] > 0) & (out["sec_ratio"] <= SEC_RATIO_MAX))
+                               | (out["sec_ratio_abs"] <= SEC_RATIO_MAX))
+                            & (out["sec_standout"] >= SEC_STANDOUT)
                             & (quiet | noisy_ok))
     out["by_reference"] = np.abs(out["full_ncc"]) >= FULL_NCC_MIN
     out["is_pd"] = out["by_spike_pair"] | out["by_reference"]
@@ -646,7 +664,7 @@ def make_figure(path, name, d, res, ref):
 # File handling
 # ----------------------------------------------------------------------------
 # Built-in references: every .txt in the "references" folder bundled with the app
-# (gis_B1_waveform = B1_083, TF_B1/TF_B2/TF_B3_waveform). Extra ones can be added.
+# (gis_B1_waveform = B1_083, LN75MVA TF1/TF2, TampsAve10 TF4). Extra ones can be added.
 
 
 LOG_FIELDS = ["processed_at", "file", "references", "pulses", "status", "frequency_hz", "frequency_source",
@@ -925,7 +943,16 @@ def reference_set(extra=None):
     if not found:
         raise PD2Error("no reference waveforms found")
     first = "gis_b1_waveform.txt"     # the general reference first (used for the figure overlay)
-    return [found[k] for k in sorted(found, key=lambda k: (k != first, k))]
+    paths, seen = [], set()
+    for k in sorted(found, key=lambda k: (k != first, k)):
+        try:     # the same waveform under two names is used once
+            h = hashlib.md5(load_reference(found[k]).tobytes()).hexdigest()
+        except Exception:
+            h = k
+        if h not in seen:
+            seen.add(h)
+            paths.append(found[k])
+    return paths
 
 
 def settings_path():
@@ -1070,7 +1097,7 @@ def main(argv=None):
     ap.add_argument("--watch2", default=None, help="incoming folder 2 (optional)")
     ap.add_argument("--out2", default=None, help="output folder 2 (needed with --watch2)")
     ap.add_argument("--refs", default=None, help="extra folder of reference waveforms (.txt), or one file; "
-                                                 "added to the built-in B1_083, TF_B1, TF_B2, TF_B3")
+                                                 "added to the 25 built-in references")
     ap.add_argument("--once", action="store_true", help="process the files present now, then exit")
     ap.add_argument("--interval", type=float, default=5.0, help="seconds between folder scans (default 5)")
     ap.add_argument("--settle", type=float, default=3.0,
@@ -1159,7 +1186,7 @@ def gui(selftest=False):
     tk.Frame(frm, height=6).grid(row=6, column=0)
     folder_row(7, "Extra references", ref_var, "Optional folder of extra reference waveforms (.txt)")
     frm.columnconfigure(1, weight=1)
-    tk.Label(frm, text="(optional – built in: B1_083, TF_B1, TF_B2, TF_B3; any .txt waveform in this folder is added)",
+    tk.Label(frm, text="(optional – 25 built in: B1_083, LN75MVA TF1/TF2, TampsAve10; any .txt waveform in this folder is added)",
              fg="#666", anchor="w").grid(row=8, column=1, sticky="w", padx=4)
 
     bar = tk.Frame(root, padx=10)
