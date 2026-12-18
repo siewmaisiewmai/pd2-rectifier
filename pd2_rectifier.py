@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """
-火眼金睛 (Huo Yan Jin Jing) - watches folders for Techimp .pd2 files and rectifies them.
+火眼金睛 (Huo Yan Jin Jing) - detection only. Watches folders for Techimp .pd2
+files and extracts the PD pulses. The phase is NOT touched: no frequency
+reconstruction, no sync-lock check, no phase rebuild, no phase shift.
 
 For every new .pd2 file that lands in the watch folder, the programme:
 
@@ -12,41 +14,25 @@ For every new .pd2 file that lands in the watch folder, the programme:
      References built in: 25 waveforms - B1_083 (gis_B1_waveform), LN75MVA TF1
      (B1-B3) and TF2 (Y1, Y2), TampsAve10 TF4 (B1-B3).
      File names and numbers play no part.
-  2. Reconstructs the supply frequency from the times between those pulses (Ti).
-     If Ti is too uncertain (fewer than 4 PD or bootstrap sd > 0.01 Hz) and the
-     instrument locked to the sync, the locked-sync frequency is used.
-  3. Finds where the sync was free-running, where it lost lock and where it
-     relocked, from the instrument's own phase column.
-  4. Recomputes every pulse phase as 360 * f * t + phi0, with phi0 taken from
-     the file's own locked segment. If the file never locked, the drift of the
-     free-running reference is removed and its mean position is kept
-     (absolute phase is then unknown).
-     If the file stayed locked to the sync from start to end, nothing is
-     rectified: the phase and the sync-frequency field are kept as recorded.
-  5. Writes, into the output folder:
-        <name>_PD_extracted.pd2     PD pulses only, corrected phase
-        <name>_sync_corrected.pd2   every pulse, corrected phase
+  2. Writes, into the output folder, with every phase exactly as recorded:
+        <name>_PD_extracted.pd2     PD pulses only
         <name>_positive_pair.pd2    positive PD and their negative counterpart 180 deg away
         <name>_negative_pair.pd2    negative PD and their positive counterpart 180 deg away
-                                    (see 6.)
+                                    (see 3.)
         <name>_analysis.png         diagnostic figure (if matplotlib is installed)
      and appends one line per file to rectifier_log.csv.
-  6. Polarity pairs. Each PD has the polarity it shows on the PRPD (sign of its
+  3. Polarity pairs. Each PD has the polarity it shows on the PRPD (sign of its
      largest sample). The cycle is split into two halves 180 deg apart: half A is
      centred on the main positive cluster (where positive PD are densest), half B
      is the other half. Every PD goes into one of two files:
        <name>_positive_pair.pd2  positive PD in half A + negative PD in half B
-                                 (the positive pulses and their negative
-                                 counterpart 180 deg away)
        <name>_negative_pair.pd2  negative PD in half A + positive PD in half B
-                                 (the opposite polarity: negative pulses within
-                                 the positive cluster's phase, and their positive
-                                 counterpart 180 deg away)
+                                 (the opposite polarity)
      Together they hold exactly the pulses of <name>_PD_extracted.pd2. A file with
-     no pulses is not written. No phase shift is applied.
+     no pulses is not written.
 
-Waveforms and time stamps are copied unchanged. Only the phase column, the
-pulse count, the data-block length and the sync-frequency field are rewritten.
+Waveforms, time stamps, phases and the sync-frequency field are copied
+unchanged; only the pulse count and the data-block length are rewritten.
 Each file is processed using only its own data.
 
 Usage
@@ -116,7 +102,7 @@ FULL_NCC_MIN = 0.70             # ... correlation >= 0.70 (upright or inverted)
 HP_SAMPLES = 15                 # high-pass: remove a 150 ns moving average
 NOISE_WINDOW = (5, 85)          # pre-trigger samples used for the noise level
 MIN_PD_FOR_TI = 4               # minimum PD pulses to try Ti
-METHOD_TAG = "|m6"              # stored with processed files; older results are redone
+METHOD_TAG = "|d1"              # stored with processed files; older results are redone
 TI_MAX_SD_HZ = 0.01         # Ti accepted if bootstrap sd <= this (when a lock exists)
 SEARCH_HALF_BAND_HZ = 0.5   # Ti search band around the instrument's own frequency
 JUMP_DEG = 12.0             # phase step between consecutive pulses = sync disturbance
@@ -542,6 +528,28 @@ def analyse(d, ref):
     return res
 
 
+def detect_only(d, ref):
+    """Step 1 only: find the PD pulses. The recorded phase is kept as it is."""
+    ph, w, n = d["ph"], d["w"], d["n"]
+    res = dict(n=n, notes=[], phase=np.mod(ph, 360.0), mode="phase as recorded")
+    if n == 0:
+        res["notes"].append("no pulses in file")
+        res.update(sel=np.zeros(0, int), peak=np.zeros(0))
+        return res
+    det = detect_pd(w, ref)
+    sel = np.where(det["is_pd"])[0]
+    peak = np.where(w.max(1) > -w.min(1), w.max(1), w.min(1))
+    pos_idx = sel[peak[sel] > 0]
+    neg_idx = sel[peak[sel] < 0]
+    phase = res["phase"]
+    res.update(det=det, sel=sel, peak=peak, n_pos=len(pos_idx), n_neg=len(neg_idx),
+               cl_pos=circ_mean(phase[pos_idx]) if len(pos_idx) else None,
+               cl_neg=circ_mean(phase[neg_idx]) if len(neg_idx) else None,
+               sec_delay_us=float(np.nanmedian(det["sec_delay"][sel])) if len(sel) and np.isfinite(det["sec_delay"][sel]).any() else None,
+               n_spike_pair=int(det["by_spike_pair"][sel].sum()), n_reference=int(det["by_reference"][sel].sum()))
+    return res
+
+
 def _ang_dist(a, b):
     return np.abs((np.asarray(a, float) - b + 180.0) % 360.0 - 180.0)
 
@@ -591,20 +599,8 @@ def make_figure(path, name, d, res, ref):
         return False
     t, w = d["t"], d["w"]
     sel, peak, phase = res["sel"], res["peak"] * 1e3, res["phase"]
-    fig, ax = plt.subplots(1, 3, figsize=(18, 4.2))
-    a = ax[0]
-    a.plot(t[::max(1, len(t) // 4000)], res["resid"][::max(1, len(t) // 4000)], ".", ms=2, color="#555")
-    if res["lock"] is not None:
-        a.axvspan(t[0], res["lock"]["t0"], color="#ff7f0e", alpha=.1, label="before lock")
-        for lo, hi in res["losses"]:
-            a.axvspan(lo, hi, color="#d62728", alpha=.25, label="sync lost %.3f-%.3f s" % (lo, hi))
-    else:
-        a.axvspan(t[0], t[-1], color="#ff7f0e", alpha=.1, label="never locked")
-    a.set_ylim(0, 360)
-    a.set_xlabel("time [s]")
-    a.set_ylabel("instrument phase - %.3f Hz model [deg]" % res["f"])
-    a.set_title("%s sync reference (f from %s)" % (name, res["f_src"]), fontsize=9)
-    a.legend(fontsize=7)
+    fig, ax = plt.subplots(1, 2, figsize=(13, 4.2))
+    ax = [None, ax[0], ax[1]]
     a = ax[1]
     if len(t) > 200:
         a.hist2d(phase, peak, bins=[180, 120], cmap="Greys", norm=LogNorm())
@@ -633,9 +629,9 @@ def make_figure(path, name, d, res, ref):
         a.set_ylim(ylo, yhi)
     a.set_xlim(0, 360)
     a.set_xticks(range(0, 361, 45))
-    a.set_xlabel("phase [deg]" if res.get("write_f", 1) is None else "corrected phase [deg]")
+    a.set_xlabel("phase [deg] (as recorded)")
     a.set_ylabel("peak [mV]")
-    a.set_title("%s corrected PRPD (%s)" % (name, res["mode"]), fontsize=9)
+    a.set_title("%s PRPD of the PD (phase as recorded)" % name, fontsize=9)
     if a.get_legend_handles_labels()[1]:
         a.legend(fontsize=7)
     a = ax[2]
@@ -667,12 +663,10 @@ def make_figure(path, name, d, res, ref):
 # (gis_B1_waveform = B1_083, LN75MVA TF1/TF2, TampsAve10 TF4). Extra ones can be added.
 
 
-LOG_FIELDS = ["processed_at", "file", "references", "pulses", "status", "frequency_hz", "frequency_source",
-              "ti_frequency_hz", "ti_sd_hz", "locked_sync_hz", "sync_lost_windows_s", "phase_mode",
-              "phi0_deg", "max_dev_from_lock_deg", "extracted", "extracted_pos", "extracted_neg", "pd_by_spike_pair", "pd_by_reference_match",
+LOG_FIELDS = ["processed_at", "file", "references", "pulses", "status", "phase_mode", "extracted", "extracted_pos", "extracted_neg", "pd_by_spike_pair", "pd_by_reference_match",
               "pos_cluster_deg", "neg_cluster_deg", "second_spike_delay_us",
               "half_a_deg", "positive_pair", "negative_pair", "neg_pair_detail",
-              "original_sync_field", "notes"]
+              "sync_field", "notes"]
 
 
 def fmt(v, nd=4):
@@ -690,24 +684,23 @@ def process_file(src, out_dir, ref_paths, make_fig=True):
     ref_paths = [ref_paths] if isinstance(ref_paths, str) else list(ref_paths)
     ref = [load_reference(p) for p in ref_paths]
     d = read_pd2(src)
-    res = analyse(d, ref)
+    res = detect_only(d, ref)
     row.update(references=" ".join(os.path.splitext(os.path.basename(p))[0] for p in ref_paths), pulses=d["n"],
-               original_sync_field=fmt(float(d["sync_f"]), 6))
+               sync_field=fmt(float(d["sync_f"]), 6))
     row["_state"] = METHOD_TAG
-    if d["n"] == 0 or res.get("f") is None:
+    if d["n"] == 0:
         row.update(status="skipped", notes="; ".join(res["notes"]))
         row["_state"] = METHOD_TAG + "|skipped"
         return row
     written = []
+    p = os.path.join(out_dir, name + "_PD_extracted.pd2")
     if len(res["sel"]):
-        p = os.path.join(out_dir, name + "_PD_extracted.pd2")
-        write_pd2(p, d, res["sel"], res["phase"], res.get("write_f", res["f"]))
+        write_pd2(p, d, res["sel"], res["phase"], None)
         written.append(p)
     else:
         res["notes"].append("no PD pulses found - no extracted file")
-    p = os.path.join(out_dir, name + "_sync_corrected.pd2")
-    write_pd2(p, d, np.arange(d["n"]), res["phase"], res.get("write_f", res["f"]))
-    written.append(p)
+        if os.path.exists(p):
+            os.remove(p)
     pr = dict(centre=None, pos_pair=[], neg_pair=[], a_pos=0, a_neg=0, b_pos=0, b_neg=0)
     try:
         pr = polarity_pairs(res)
@@ -720,7 +713,7 @@ def process_file(src, out_dir, ref_paths, make_fig=True):
     for key, tag in (("pos_pair", "_positive_pair.pd2"), ("neg_pair", "_negative_pair.pd2")):
         p = os.path.join(out_dir, name + tag)
         if pr[key]:
-            write_pd2(p, d, np.array(sorted(pr[key])), res["phase"], res.get("write_f", res["f"]))
+            write_pd2(p, d, np.array(sorted(pr[key])), res["phase"], None)
             written.append(p)
         elif os.path.exists(p):
             os.remove(p)       # left over from an earlier run of the same file
@@ -734,10 +727,7 @@ def process_file(src, out_dir, ref_paths, make_fig=True):
                 plt.close("all")
             except Exception:
                 pass
-    row.update(status="ok", frequency_hz=fmt(res["f"]), frequency_source=res["f_src"],
-               ti_frequency_hz=fmt(res["f_ti"]), ti_sd_hz=fmt(res["sd_ti"]), locked_sync_hz=fmt(res["f_lock"]),
-               sync_lost_windows_s=" ".join("%.3f-%.3f" % w for w in res["losses"]),
-               phase_mode=res["mode"], phi0_deg=fmt(res["phi0"], 1), max_dev_from_lock_deg=fmt(res["lock_dev"], 1),
+    row.update(status="ok", phase_mode=res["mode"],
                extracted=len(res["sel"]), extracted_pos=res["n_pos"], extracted_neg=res["n_neg"],
                pos_cluster_deg=fmt(res["cl_pos"], 0), neg_cluster_deg=fmt(res["cl_neg"], 0),
                second_spike_delay_us=fmt(res["sec_delay_us"], 2), pd_by_spike_pair=res["n_spike_pair"],
@@ -873,11 +863,9 @@ def scan(watch, out_dir, ref_path, state, pending, make_fig, settle_s):
             if row.get("status") == "skipped":
                 log.info("  %s: skipped (%s)", e, row.get("notes", ""))
             else:
-                log.info("  %s: %s pulses, PD found %s (+%s / -%s), f=%s Hz (%s), %s", e, row.get("pulses"),
+                log.info("  %s: %s pulses, PD found %s (+%s / -%s), %s", e, row.get("pulses"),
                          row.get("extracted", 0), row.get("extracted_pos", 0), row.get("extracted_neg", 0),
-                         row.get("frequency_hz", "-"), row.get("frequency_source", "-"), row.get("phase_mode", ""))
-                if row.get("sync_lost_windows_s"):
-                    log.info("  %s: sync lost %s s - phase rectified", e, row["sync_lost_windows_s"])
+                         row.get("phase_mode", ""))
                 for line in row.get("_pairs", []):
                     log.info("  %s: %s", e, line)
         except PD2Error as err:
@@ -1309,6 +1297,8 @@ def gui(selftest=False):
     open2_btn.configure(command=lambda: open_out(out2_var))
     root.protocol("WM_DELETE_WINDOW", on_close)
     add_line("%s ready. Choose the folders and press Start watching." % APP_NAME)
+    add_line("Detection only: the PD pulses are extracted with every phase exactly as recorded "
+             "(no frequency, sync or phase correction).")
     add_line("Each file also gives <name>_positive_pair.pd2 (positive PD + negative counterpart 180 deg away) and "
              "<name>_negative_pair.pd2 (negative PD + positive counterpart 180 deg away). No phase shift.")
     add_line("Files from incoming folder 1 go to output folder 1, files from incoming folder 2 to output folder 2. "

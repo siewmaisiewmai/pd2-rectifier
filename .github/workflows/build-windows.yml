@@ -26,7 +26,7 @@ jobs:
           $p = Start-Process -FilePath "dist\火眼金睛.exe" -ArgumentList "--watch","tests","--out","selfcheck_out","--once" -Wait -PassThru
           Get-Content selfcheck_out\rectifier.log
           if ($p.ExitCode -ne 0) { throw "火眼金睛.exe exited with code $($p.ExitCode)" }
-          foreach ($f in "B1_086_PD_extracted.pd2","B1_086_sync_corrected.pd2","B1_086_analysis.png","rectifier_log.csv") {
+          foreach ($f in "B1_086_PD_extracted.pd2","B1_086_positive_pair.pd2","B1_086_analysis.png","rectifier_log.csv") {
             if (-not (Test-Path "selfcheck_out\$f")) { throw "self-check failed: $f was not written" }
           }
           Write-Host "Self-check passed"
@@ -41,9 +41,9 @@ jobs:
           Get-Content pair2_out\rectifier.log
           if ($p.ExitCode -ne 0) { throw "火眼金睛.exe exited with code $($p.ExitCode)" }
           foreach ($d in "pair1_out","pair2_out") {
-            if (-not (Test-Path "$d\B1_086_sync_corrected.pd2")) { throw "two-folder self-check failed: nothing written to $d" }
+            if (-not (Test-Path "$d\B1_086_PD_extracted.pd2")) { throw "two-folder self-check failed: nothing written to $d" }
           }
-          if ((Get-FileHash pair1_out\B1_086_sync_corrected.pd2).Hash -ne (Get-FileHash pair2_out\B1_086_sync_corrected.pd2).Hash) { throw "the two outputs differ" }
+          if ((Get-FileHash pair1_out\B1_086_PD_extracted.pd2).Hash -ne (Get-FileHash pair2_out\B1_086_PD_extracted.pd2).Hash) { throw "the two outputs differ" }
           Write-Host "Two-folder self-check passed"
 
       - name: Self-check - open the window and take a screenshot
@@ -77,5 +77,5 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: HuoYanJinJing-plain-windows
+          name: HuoYanJinJing-detect-only-windows
           path: release

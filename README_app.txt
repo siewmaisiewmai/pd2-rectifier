@@ -2,14 +2,18 @@
 ===================================================
 "Fiery eyes, golden pupils": Sun Wukong's true sight, which sees through every
 disguise. This program does the same for partial discharge - it picks the true PD
-out of the noise and rectifies the phase where the sync lock was lost.
+out of the noise.
+
+THIS VERSION: DETECTION ONLY. It extracts the PD pulses and leaves every phase
+exactly as recorded - no frequency reconstruction (Ti), no sync-lock check, no
+phase rebuild and no phase shift. The sync-frequency field is not changed.
 
 No Python or installation needed. Copy this folder anywhere (e.g. C:\HuoYanJinJing)
 and double-click 火眼金睛.exe.
 
 USING IT
   1. Incoming folder 1 - where new .pd2 files arrive.
-     Output folder 1   - where its rectified files go.
+     Output folder 1   - where its output files go.
   2. Optional second pair: Incoming folder 2 -> Output folder 2. Leave both empty
      to watch only folder 1. Files from incoming folder 1 always go to output
      folder 1, and files from incoming folder 2 to output folder 2.
@@ -26,16 +30,15 @@ USING IT
   shell:startup) to have it watch automatically after every log-in.
 
 OUTPUT (per input file)
-  <name>_PD_extracted.pd2     PD pulses only, corrected phase
-  <name>_sync_corrected.pd2   every pulse, corrected phase
+  <name>_PD_extracted.pd2     PD pulses only, phase as recorded
   <name>_positive_pair.pd2    positive PD + their negative counterpart 180 deg away
   <name>_negative_pair.pd2    negative PD + their positive counterpart 180 deg away
                               (the opposite polarity; see POLARITY PAIRS)
-  <name>_analysis.png         sync timeline, PRPD (halves A/B marked, negative
-                              pair drawn hollow), extracted waveforms
+  <name>_analysis.png         PRPD of the PD (halves A/B marked, negative pair
+                              drawn hollow), extracted waveforms
   Each output folder gets its own:
-  rectifier_log.csv           one line per file: frequency and its source, sync-loss
-                              windows, anchoring, counts, cluster phases, notes
+  rectifier_log.csv           one line per file: PD counts, how they were found,
+                              cluster phases, pair counts, notes
   rectifier.log               running log, including any errors
 
 POLARITY PAIRS
@@ -55,8 +58,7 @@ POLARITY PAIRS
   rectifier_log.csv give half A's range and how many PD went into each file.
   Phases are never shifted: in PDProcessing, set the phase shift to 0 to see the
   angles given in the log (any shift you set moves both halves together).
-  A file that stayed locked to the sync from start to end keeps its recorded
-  phase exactly; only files that lost the lock or never locked are rectified.
+  All phases are exactly as recorded in the incoming file.
   <name>_opposite_polarity.pd2 from earlier versions is removed when its file
   is processed again.
 
@@ -93,17 +95,11 @@ PD RECOGNITION
   10 ns, two columns: time and amplitude) in a folder and choose it as "Extra
   references" in the window.
 
-RULES FOR THE PHASE CORRECTION (each file uses only its own data)
-  - Frequency from the times between PD pulses (Ti); if Ti is too uncertain
-    (< 4 PD or sd > 0.01 Hz) the file's own locked-sync frequency is used.
-  - Sync loss = phase steps > 12 deg between pulses; a perfectly linear stretch is
-    a free-running reference, a jittering stretch after a disturbance is a lock.
-  - Phase = 360 x f x t + phi0, phi0 from the file's own lock. Files that never
-    locked get their drift removed; their absolute phase is unknown (flagged).
+PHASE
+  - No phase correction of any kind: every pulse keeps the phase recorded in the
+    incoming file, and the sync-frequency field is left as it is.
   - Waveforms and time stamps are unchanged; every output is read back and checked.
-  - Files processed by an older version are redone automatically with this method.
-  - If the sync stayed locked for the whole record, the phase changes only by the
-    small difference between the Ti frequency and the instrument's (a few degrees).
+  - Files processed by an older version are redone automatically by this one.
 
 FIRST START
   - Windows SmartScreen may say "Windows protected your PC" because the program is
