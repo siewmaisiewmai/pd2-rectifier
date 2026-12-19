@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-火眼金睛 (Huo Yan Jin Jing) - detection only. Watches folders for Techimp .pd2
+火眼金睛 (Huo Yan Jin Jing) ver. 10 - detection only. Watches folders for Techimp .pd2
 files and extracts the PD pulses. The phase is NOT touched: no frequency
 reconstruction, no sync-lock check, no phase rebuild, no phase shift.
 
@@ -16,21 +16,8 @@ For every new .pd2 file that lands in the watch folder, the programme:
      File names and numbers play no part.
   2. Writes, into the output folder, with every phase exactly as recorded:
         <name>_PD_extracted.pd2     PD pulses only
-        <name>_positive_pair.pd2    positive PD and their negative counterpart 180 deg away
-        <name>_negative_pair.pd2    negative PD and their positive counterpart 180 deg away
-                                    (see 3.)
         <name>_analysis.png         diagnostic figure (if matplotlib is installed)
      and appends one line per file to rectifier_log.csv.
-  3. Polarity pairs. Each PD has the polarity it shows on the PRPD (sign of its
-     largest sample). The cycle is split into two halves 180 deg apart: half A is
-     centred on the main positive cluster (where positive PD are densest), half B
-     is the other half. Every PD goes into one of two files:
-       <name>_positive_pair.pd2  positive PD in half A + negative PD in half B
-       <name>_negative_pair.pd2  negative PD in half A + positive PD in half B
-                                 (the opposite polarity)
-     Together they hold exactly the pulses of <name>_PD_extracted.pd2. A file with
-     no pulses is not written.
-
 Waveforms, time stamps, phases and the sync-frequency field are copied
 unchanged; only the pulse count and the data-block length are rewritten.
 Each file is processed using only its own data.
@@ -102,7 +89,7 @@ FULL_NCC_MIN = 0.70             # ... correlation >= 0.70 (upright or inverted)
 HP_SAMPLES = 15                 # high-pass: remove a 150 ns moving average
 NOISE_WINDOW = (5, 85)          # pre-trigger samples used for the noise level
 MIN_PD_FOR_TI = 4               # minimum PD pulses to try Ti
-METHOD_TAG = "|d1"              # stored with processed files; older results are redone
+METHOD_TAG = "|v10"              # stored with processed files; older results are redone
 TI_MAX_SD_HZ = 0.01         # Ti accepted if bootstrap sd <= this (when a lock exists)
 SEARCH_HALF_BAND_HZ = 0.5   # Ti search band around the instrument's own frequency
 JUMP_DEG = 12.0             # phase step between consecutive pulses = sync disturbance
@@ -110,9 +97,7 @@ JUMP_CLUSTER_GAP_S = 0.2    # jumps closer than this belong to one event
 FREE_RUN_SD_DEG = 0.2       # residual sd below this = free-running (perfectly linear)
 MIN_LOCK_PULSES = 3
 MIN_LOCK_SPAN_S = 0.3
-# polarity pairs
-PAIR_NEIGHBOUR_DEG = 20.0   # neighbourhood used to find where the positive PD are densest
-PAIR_CENTRE_DEG = 45.0      # positive PD this close to the densest point set the centre of half A
+
 
 HDR_LEN = 0x278
 OFF_COUNT = 0x160
@@ -550,42 +535,6 @@ def detect_only(d, ref):
     return res
 
 
-def _ang_dist(a, b):
-    return np.abs((np.asarray(a, float) - b + 180.0) % 360.0 - 180.0)
-
-
-def polarity_pairs(res):
-    """Split the PD into the positive pair and the negative pair (see 6. above).
-    Returns dict(centre=deg or None, pos_pair=[pulse indices], neg_pair=[...], counts)."""
-    sel = np.asarray(res["sel"])
-    out = dict(centre=None, pos_pair=[], neg_pair=[], a_pos=0, a_neg=0, b_pos=0, b_neg=0)
-    if len(sel) == 0:
-        return out
-    phase = np.mod(res["phase"][sel], 360.0)
-    pol = np.sign(res["peak"][sel])
-    pos = phase[pol > 0]
-    if len(pos):
-        cnt = np.array([(_ang_dist(pos, x) <= PAIR_NEIGHBOUR_DEG).sum() for x in pos])
-        peak_at = pos[int(np.argmax(cnt))]
-        near = pos[_ang_dist(pos, peak_at) <= PAIR_CENTRE_DEG]
-        c = float(np.mod(np.degrees(np.angle(np.exp(1j * np.radians(near)).mean())), 360.0))
-    else:   # no positive PD: centre half A opposite the negative PD
-        neg = phase[pol < 0]
-        c = float(np.mod(np.degrees(np.angle(np.exp(1j * np.radians(neg)).mean())) + 180.0, 360.0))
-    in_a = _ang_dist(phase, c) <= 90.0
-    pos_pair = (in_a & (pol > 0)) | (~in_a & (pol < 0))
-    out.update(centre=c, pos_pair=sel[pos_pair].tolist(), neg_pair=sel[~pos_pair].tolist(),
-               a_pos=int((in_a & (pol > 0)).sum()), a_neg=int((in_a & (pol < 0)).sum()),
-               b_pos=int((~in_a & (pol > 0)).sum()), b_neg=int((~in_a & (pol < 0)).sum()))
-    return out
-
-
-def half_range(c, half):
-    """'start-end' of half A (half=0) or B (half=1) around centre c."""
-    s0 = np.mod(c - 90.0 + 180.0 * half, 360.0)
-    return "%.0f-%.0f" % (s0, np.mod(s0 + 180.0, 360.0))
-
-
 # ----------------------------------------------------------------------------
 # Figure
 # ----------------------------------------------------------------------------
@@ -604,29 +553,10 @@ def make_figure(path, name, d, res, ref):
     a = ax[1]
     if len(t) > 200:
         a.hist2d(phase, peak, bins=[180, 120], cmap="Greys", norm=LogNorm())
-    pr = res.get("pairs") or {}
-    in_neg = np.isin(sel, pr.get("neg_pair", []))
-    p = sel[(peak[sel] > 0) & ~in_neg]
-    q = sel[(peak[sel] < 0) & ~in_neg]
-    a.scatter(phase[p], peak[p], s=14, color="#d62728", label="positive pair: +ve (%d)" % len(p))
-    a.scatter(phase[q], peak[q], s=14, color="#1f77b4", label="positive pair: -ve (%d)" % len(q))
-    p2 = sel[(peak[sel] > 0) & in_neg]
-    q2 = sel[(peak[sel] < 0) & in_neg]
-    if len(p2) + len(q2):   # negative pair: hollow markers
-        a.scatter(phase[p2], peak[p2], s=22, facecolors="none", edgecolors="#d62728", lw=1.1,
-                  label="negative pair: +ve (%d)" % len(p2))
-        a.scatter(phase[q2], peak[q2], s=22, facecolors="none", edgecolors="#1f77b4", lw=1.1,
-                  label="negative pair: -ve (%d)" % len(q2))
-    pr = res.get("pairs")
-    if pr and pr["centre"] is not None:
-        ylo, yhi = a.get_ylim()
-        c = pr["centre"]
-        for b in (c - 90.0, c + 90.0):
-            a.axvline(np.mod(b, 360.0), color="k", lw=.8, ls="--")
-        for half, lab in ((0, "half A"), (1, "half B")):
-            a.text(np.mod(c + 180.0 * half, 360.0), yhi * 0.93, lab, ha="center", va="top", fontsize=8,
-                   bbox=dict(boxstyle="round,pad=0.2", fc="white", ec="none", alpha=.8))
-        a.set_ylim(ylo, yhi)
+    p = sel[peak[sel] > 0]
+    q = sel[peak[sel] < 0]
+    a.scatter(phase[p], peak[p], s=14, color="#d62728", label="+ve PD (%d)" % len(p))
+    a.scatter(phase[q], peak[q], s=14, color="#1f77b4", label="-ve PD (%d)" % len(q))
     a.set_xlim(0, 360)
     a.set_xticks(range(0, 361, 45))
     a.set_xlabel("phase [deg] (as recorded)")
@@ -665,7 +595,6 @@ def make_figure(path, name, d, res, ref):
 
 LOG_FIELDS = ["processed_at", "file", "references", "pulses", "status", "phase_mode", "extracted", "extracted_pos", "extracted_neg", "pd_by_spike_pair", "pd_by_reference_match",
               "pos_cluster_deg", "neg_cluster_deg", "second_spike_delay_us",
-              "half_a_deg", "positive_pair", "negative_pair", "neg_pair_detail",
               "sync_field", "notes"]
 
 
@@ -701,22 +630,10 @@ def process_file(src, out_dir, ref_paths, make_fig=True):
         res["notes"].append("no PD pulses found - no extracted file")
         if os.path.exists(p):
             os.remove(p)
-    pr = dict(centre=None, pos_pair=[], neg_pair=[], a_pos=0, a_neg=0, b_pos=0, b_neg=0)
-    try:
-        pr = polarity_pairs(res)
-    except Exception as err:   # must not stop the rectification
-        res["notes"].append("polarity pairs not found (%s)" % err)
-    res["pairs"] = pr
-    old = os.path.join(out_dir, name + "_opposite_polarity.pd2")
-    if os.path.exists(old):
-        os.remove(old)         # output of an earlier version, replaced by the two pair files
-    for key, tag in (("pos_pair", "_positive_pair.pd2"), ("neg_pair", "_negative_pair.pd2")):
+    for tag in ("_positive_pair.pd2", "_negative_pair.pd2", "_opposite_polarity.pd2"):
         p = os.path.join(out_dir, name + tag)
-        if pr[key]:
-            write_pd2(p, d, np.array(sorted(pr[key])), res["phase"], None)
-            written.append(p)
-        elif os.path.exists(p):
-            os.remove(p)       # left over from an earlier run of the same file
+        if os.path.exists(p):
+            os.remove(p)       # written by an earlier version for the same file; ver. 10 makes none
     if make_fig:
         try:
             make_figure(os.path.join(out_dir, name + "_analysis.png"), name, d, res, ref)
@@ -732,21 +649,7 @@ def process_file(src, out_dir, ref_paths, make_fig=True):
                pos_cluster_deg=fmt(res["cl_pos"], 0), neg_cluster_deg=fmt(res["cl_neg"], 0),
                second_spike_delay_us=fmt(res["sec_delay_us"], 2), pd_by_spike_pair=res["n_spike_pair"],
                pd_by_reference_match=res["n_reference"],
-               half_a_deg="" if pr["centre"] is None else half_range(pr["centre"], 0),
-               positive_pair=len(pr["pos_pair"]), negative_pair=len(pr["neg_pair"]),
-               neg_pair_detail="%d neg in A, %d pos in B" % (pr["a_neg"], pr["b_pos"]),
                notes="; ".join(res["notes"]))
-    if pr["centre"] is not None:
-        n_pd = len(res["sel"])
-        row["_pairs"] = [
-            "half A %s deg (main positive cluster), half B %s deg" % (half_range(pr["centre"], 0),
-                                                                        half_range(pr["centre"], 1)),
-            "positive pair: %d of %d PD (%d positive in A + %d negative in B)%s" % (
-                len(pr["pos_pair"]), n_pd, pr["a_pos"], pr["b_neg"],
-                " -> %s_positive_pair.pd2" % name if pr["pos_pair"] else ""),
-            "negative pair: %d of %d PD (%d negative in A + %d positive in B)%s" % (
-                len(pr["neg_pair"]), n_pd, pr["a_neg"], pr["b_pos"],
-                " -> %s_negative_pair.pd2" % name if pr["neg_pair"] else " - no file")]
     return row
 
 
@@ -866,8 +769,6 @@ def scan(watch, out_dir, ref_path, state, pending, make_fig, settle_s):
                 log.info("  %s: %s pulses, PD found %s (+%s / -%s), %s", e, row.get("pulses"),
                          row.get("extracted", 0), row.get("extracted_pos", 0), row.get("extracted_neg", 0),
                          row.get("phase_mode", ""))
-                for line in row.get("_pairs", []):
-                    log.info("  %s: %s", e, line)
         except PD2Error as err:
             if "still copying" in str(err):
                 pending[e] = (sig, now)
@@ -901,7 +802,7 @@ def scan(watch, out_dir, ref_path, state, pending, make_fig, settle_s):
 # ----------------------------------------------------------------------------
 # Application: folders, settings, watcher thread
 # ----------------------------------------------------------------------------
-APP_NAME = "火眼金睛"
+APP_NAME = "火眼金睛 ver. 10"
 FROZEN = getattr(sys, "frozen", False)
 
 
@@ -1299,8 +1200,6 @@ def gui(selftest=False):
     add_line("%s ready. Choose the folders and press Start watching." % APP_NAME)
     add_line("Detection only: the PD pulses are extracted with every phase exactly as recorded "
              "(no frequency, sync or phase correction).")
-    add_line("Each file also gives <name>_positive_pair.pd2 (positive PD + negative counterpart 180 deg away) and "
-             "<name>_negative_pair.pd2 (negative PD + positive counterpart 180 deg away). No phase shift.")
     add_line("Files from incoming folder 1 go to output folder 1, files from incoming folder 2 to output folder 2. "
              "Log lines are marked [1] or [2].")
     add_line("New .pd2 files are processed once they have finished copying. "

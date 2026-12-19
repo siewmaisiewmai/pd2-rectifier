@@ -1,10 +1,10 @@
-火眼金睛 (Huo Yan Jin Jing) - Windows application
-===================================================
+火眼金睛 (Huo Yan Jin Jing) ver. 10 - Windows application
+===========================================================
 "Fiery eyes, golden pupils": Sun Wukong's true sight, which sees through every
 disguise. This program does the same for partial discharge - it picks the true PD
 out of the noise.
 
-THIS VERSION: DETECTION ONLY. It extracts the PD pulses and leaves every phase
+VER. 10: DETECTION ONLY. It extracts the PD pulses and leaves every phase
 exactly as recorded - no frequency reconstruction (Ti), no sync-lock check, no
 phase rebuild and no phase shift. The sync-frequency field is not changed.
 
@@ -31,36 +31,11 @@ USING IT
 
 OUTPUT (per input file)
   <name>_PD_extracted.pd2     PD pulses only, phase as recorded
-  <name>_positive_pair.pd2    positive PD + their negative counterpart 180 deg away
-  <name>_negative_pair.pd2    negative PD + their positive counterpart 180 deg away
-                              (the opposite polarity; see POLARITY PAIRS)
-  <name>_analysis.png         PRPD of the PD (halves A/B marked, negative pair
-                              drawn hollow), extracted waveforms
+  <name>_analysis.png         PRPD of the PD and their waveforms
   Each output folder gets its own:
   rectifier_log.csv           one line per file: PD counts, how they were found,
-                              cluster phases, pair counts, notes
+                              cluster phases, notes
   rectifier.log               running log, including any errors
-
-POLARITY PAIRS
-  Each PD keeps the polarity it shows on the PRPD (sign of its largest sample).
-  The cycle is split into two halves 180 deg apart:
-    half A - centred on the main positive cluster (where positive PD are densest)
-    half B - the other half
-  Every PD of <name>_PD_extracted.pd2 goes into exactly one of two files:
-    <name>_positive_pair.pd2   positive PD in half A + negative PD in half B
-                               = the positive pulses and their negative
-                                 counterpart 180 deg away
-    <name>_negative_pair.pd2   negative PD in half A + positive PD in half B
-                               = the opposite polarity: negative pulses at the
-                                 phase of the positive cluster, and their
-                                 positive counterpart 180 deg away
-  A file with no pulses is not written. The log window, rectifier.log and
-  rectifier_log.csv give half A's range and how many PD went into each file.
-  Phases are never shifted: in PDProcessing, set the phase shift to 0 to see the
-  angles given in the log (any shift you set moves both halves together).
-  All phases are exactly as recorded in the incoming file.
-  <name>_opposite_polarity.pd2 from earlier versions is removed when its file
-  is processed again.
 
 PD RECOGNITION
   File names and numbers do not matter. 25 reference waveforms are built in
