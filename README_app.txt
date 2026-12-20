@@ -1,10 +1,10 @@
-火眼金睛 (Huo Yan Jin Jing) ver. 12 - Windows application
+火眼金睛 (Huo Yan Jin Jing) ver. 13 - Windows application
 ===========================================================
 "Fiery eyes, golden pupils": Sun Wukong's true sight, which sees through every
 disguise. This program does the same for partial discharge - it picks the true PD
 out of the noise.
 
-VER. 12: DETECTION AND SECOND-SOURCE SEARCH. It extracts the PD pulses and leaves every phase
+VER. 13: DETECTION AND SECOND-SOURCE SEARCH. It extracts the PD pulses and leaves every phase
 exactly as recorded - no frequency reconstruction (Ti), no sync-lock check, no
 phase rebuild and no phase shift. The sync-frequency field is not changed.
 
@@ -43,8 +43,8 @@ OUTPUT (per input file)
 
 MAJORITY AND SECOND SOURCE
   - The polarity of a PD is that of its WAVEFORM: the direction of its FIRST
-    excursion at the trigger (0.95-1.06 us), measured from the level just before
-    the spike (0.85-0.95 us). A slow wave or earlier pulse under the trace
+    excursion at the trigger (0.88-1.06 us - a pulse can start up to 0.1 us
+    before the trigger), measured from the level just before it (0.75-0.87 us). A slow wave or earlier pulse under the trace
     therefore does not matter, and a sharp spike followed by a deeper swing of
     the other sign keeps the polarity of the spike. The PRPD amplitude is not
     used, because it can show a positive pulse as negative (and the other way

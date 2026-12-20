@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-火眼金睛 (Huo Yan Jin Jing) ver. 12 - detection and second-source search. Watches folders for Techimp .pd2
+火眼金睛 (Huo Yan Jin Jing) ver. 13 - detection and second-source search. Watches folders for Techimp .pd2
 files and extracts the PD pulses. The phase is NOT touched: no frequency
 reconstruction, no sync-lock check, no phase rebuild, no phase shift.
 
@@ -109,7 +109,7 @@ FULL_NCC_MIN = 0.70             # ... correlation >= 0.70 (upright or inverted)
 HP_SAMPLES = 15                 # high-pass: remove a 150 ns moving average
 NOISE_WINDOW = (5, 85)          # pre-trigger samples used for the noise level
 MIN_PD_FOR_TI = 4               # minimum PD pulses to try Ti
-METHOD_TAG = "|v12"              # stored with processed files; older results are redone
+METHOD_TAG = "|v13"              # stored with processed files; older results are redone
 TI_MAX_SD_HZ = 0.01         # Ti accepted if bootstrap sd <= this (when a lock exists)
 SEARCH_HALF_BAND_HZ = 0.5   # Ti search band around the instrument's own frequency
 JUMP_DEG = 12.0             # phase step between consecutive pulses = sync disturbance
@@ -556,8 +556,9 @@ def detect_only(d, ref):
 
 
 SRC_LOBE_MAX = 0.67     # 2nd source: opposite lobe after the first spike at most 2/3 of it
-POL_BASE_FROM, POL_BASE_TO = 85, 96   # zero line: level just before the spike (0.85-0.95 us)
-POL_WIN_FROM, POL_WIN_TO = 95, 107    # first spike searched in 0.95-1.06 us
+POL_BASE_FROM, POL_BASE_TO = 75, 88   # zero line: level just before the spike (0.75-0.87 us)
+POL_WIN_FROM, POL_WIN_TO = 88, 107    # first spike searched in 0.88-1.06 us (a pulse can start up to
+                                      # ~0.1 us before the trigger at 1.0 us)
 POL_FIRST_SHARE = 0.5                 # first sample reaching half the largest excursion sets the polarity
 SRC_DENSE_DEG = 20.0    # neighbourhood for finding the densest positive waveforms
 SRC_CENTRE_DEG = 45.0   # positive PD this close to the densest point set the centre of half A
@@ -574,8 +575,8 @@ def _circ_centre(x):
 def waveform_polarity(w):
     """Polarity of each pulse's FIRST excursion at the trigger, and the opposite lobe after it.
 
-    The zero line is the level just before the spike (median of 0.85-0.95 us), so a slow wave or an
-    earlier pulse under the trace does not tilt it. In 0.95-1.06 us the first sample that reaches half
+    The zero line is the level just before the spike (median of 0.75-0.87 us), so a slow wave or an
+    earlier pulse under the trace does not tilt it. In 0.88-1.06 us the first sample that reaches half
     of the largest excursion gives the polarity - the first spike, not the largest lobe (a sharp
     spike followed by a deeper swing of the other sign keeps the spike's polarity).
     Returns (sign, opposite lobe after the first spike as a fraction of it)."""
@@ -948,7 +949,7 @@ def scan(watch, out_dir, ref_path, state, pending, make_fig, settle_s):
 # ----------------------------------------------------------------------------
 # Application: folders, settings, watcher thread
 # ----------------------------------------------------------------------------
-APP_NAME = "火眼金睛 ver. 12"
+APP_NAME = "火眼金睛 ver. 13"
 FROZEN = getattr(sys, "frozen", False)
 
 
