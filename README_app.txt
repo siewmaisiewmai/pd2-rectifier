@@ -1,10 +1,10 @@
-火眼金睛 (Huo Yan Jin Jing) ver. 10 - Windows application
+火眼金睛 (Huo Yan Jin Jing) ver. 11 - Windows application
 ===========================================================
 "Fiery eyes, golden pupils": Sun Wukong's true sight, which sees through every
 disguise. This program does the same for partial discharge - it picks the true PD
 out of the noise.
 
-VER. 10: DETECTION ONLY. It extracts the PD pulses and leaves every phase
+VER. 11: DETECTION AND SECOND-SOURCE SEARCH. It extracts the PD pulses and leaves every phase
 exactly as recorded - no frequency reconstruction (Ti), no sync-lock check, no
 phase rebuild and no phase shift. The sync-frequency field is not changed.
 
@@ -31,11 +31,33 @@ USING IT
 
 OUTPUT (per input file)
   <name>_PD_extracted.pd2     PD pulses only, phase as recorded
-  <name>_analysis.png         PRPD of the PD and their waveforms
+  <name>_PD_majority.pd2      PD of the majority waveform polarity in each cluster
+  <name>_PD_2ndSource.pd2     PD of the opposite waveform polarity inside a
+                              cluster - another PD source (only when found)
+  <name>_analysis.png         PRPD of the PD coloured by waveform polarity, clusters
+                              shaded, 2nd source ringed; and their waveforms
   Each output folder gets its own:
   rectifier_log.csv           one line per file: PD counts, how they were found,
-                              cluster phases, notes
+                              majority and 2nd-source counts, cluster ranges, notes
   rectifier.log               running log, including any errors
+
+MAJORITY AND SECOND SOURCE
+  - The polarity of a PD is that of its WAVEFORM: the sign of its first sharp
+    spike at the trigger. The PRPD amplitude is not used, because it can show a
+    positive pulse as negative (and the other way round).
+  - The cycle is split into two halves 180 deg apart; half A is centred on the
+    densest positive waveforms. In each half the more common waveform polarity
+    is the majority. PD reverse polarity 180 deg apart, so this is normally
+    positive in one half and negative in the other.
+  - A cluster runs from the first to the last majority PD of its half.
+  - PD_majority:  the majority-polarity PD of both clusters.
+  - PD_2ndSource: PD of the other polarity inside a cluster whose first spike is
+    clear (the opposite lobe next to it at most 2/3 of its size). Two polarities
+    cannot share one phase cluster, so these point to a second PD source.
+  - Other-polarity PD outside the clusters, or with an unclear first spike, are
+    kept only in PD_extracted. The log gives the counts per cluster and the PD
+    numbers (position in PD_extracted) of the 2nd-source pulses.
+  - No data are changed: the files hold the pulses exactly as recorded.
 
 PD RECOGNITION
   File names and numbers do not matter. 25 reference waveforms are built in

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-火眼金睛 (Huo Yan Jin Jing) ver. 10 - detection only. Watches folders for Techimp .pd2
+火眼金睛 (Huo Yan Jin Jing) ver. 11 - detection and second-source search. Watches folders for Techimp .pd2
 files and extracts the PD pulses. The phase is NOT touched: no frequency
 reconstruction, no sync-lock check, no phase rebuild, no phase shift.
 
@@ -16,8 +16,26 @@ For every new .pd2 file that lands in the watch folder, the programme:
      File names and numbers play no part.
   2. Writes, into the output folder, with every phase exactly as recorded:
         <name>_PD_extracted.pd2     PD pulses only
+        <name>_PD_majority.pd2      PD of the majority waveform polarity in each cluster
+        <name>_PD_2ndSource.pd2     PD of the opposite waveform polarity inside a cluster
+                                    (only written when there are any; see 3.)
         <name>_analysis.png         diagnostic figure (if matplotlib is installed)
      and appends one line per file to rectifier_log.csv.
+  3. Majority and second source. The polarity of a PD is that of its WAVEFORM:
+     the sign of its first sharp spike (around the trigger) - not the PRPD
+     amplitude, which can show a positive pulse as negative. The cycle is split
+     into two halves 180 deg apart, half A centred on the densest positive
+     waveforms. In each half the more common waveform polarity is the majority
+     (PD reverse polarity 180 deg apart, so usually + in A and - in B); its
+     cluster runs from the first to the last majority PD of that half.
+       PD_majority  = the majority-polarity PD of both halves
+       PD_2ndSource = PD of the other polarity lying inside a majority cluster,
+                      with a clear first spike (the opposite lobe next to it at
+                      most 2/3 of its size). Two polarities cannot share one phase
+                      cluster, so these point to another PD source.
+     Minority-polarity PD outside the clusters, or with an unclear first spike,
+     are kept only in PD_extracted.
+
 Waveforms, time stamps, phases and the sync-frequency field are copied
 unchanged; only the pulse count and the data-block length are rewritten.
 Each file is processed using only its own data.
@@ -89,7 +107,7 @@ FULL_NCC_MIN = 0.70             # ... correlation >= 0.70 (upright or inverted)
 HP_SAMPLES = 15                 # high-pass: remove a 150 ns moving average
 NOISE_WINDOW = (5, 85)          # pre-trigger samples used for the noise level
 MIN_PD_FOR_TI = 4               # minimum PD pulses to try Ti
-METHOD_TAG = "|v10"              # stored with processed files; older results are redone
+METHOD_TAG = "|v11"              # stored with processed files; older results are redone
 TI_MAX_SD_HZ = 0.01         # Ti accepted if bootstrap sd <= this (when a lock exists)
 SEARCH_HALF_BAND_HZ = 0.5   # Ti search band around the instrument's own frequency
 JUMP_DEG = 12.0             # phase step between consecutive pulses = sync disturbance
@@ -535,6 +553,71 @@ def detect_only(d, ref):
     return res
 
 
+SRC_LOBE_MAX = 0.67     # 2nd source: opposite lobe next to the first spike at most 2/3 of it
+SRC_DENSE_DEG = 20.0    # neighbourhood for finding the densest positive waveforms
+SRC_CENTRE_DEG = 45.0   # positive PD this close to the densest point set the centre of half A
+
+
+def _ang_dist(a, b):
+    return np.abs((np.asarray(a, float) - b + 180.0) % 360.0 - 180.0)
+
+
+def _circ_centre(x):
+    return float(np.mod(np.degrees(np.angle(np.exp(1j * np.radians(x)).mean())), 360.0))
+
+
+def waveform_polarity(w):
+    """Sign of each pulse's first sharp spike (samples 95-105, baseline removed) and the size of
+    the opposite lobe next to it as a fraction of the spike."""
+    x = w.astype(float) - np.median(w[:, 5:85], 1, keepdims=True)
+    f = x[:, 95:106]
+    i = np.arange(len(w))
+    fs = f[i, np.argmax(np.abs(f), 1)]
+    opp = np.maximum((-np.sign(fs)[:, None] * f).max(1), 0.0)
+    return np.sign(fs), opp / np.maximum(np.abs(fs), 1e-12)
+
+
+def second_source(res, w):
+    """Majority / second-source split of the PD by waveform polarity (see 3. above)."""
+    sel = np.asarray(res["sel"])
+    out = dict(majority=[], second=[], halves=[])
+    if len(sel) == 0:
+        return out
+    phase = np.mod(res["phase"][sel], 360.0)
+    pol, lobe = waveform_polarity(w[sel])
+    pos = phase[pol > 0] if (pol > 0).any() else phase
+    cnt = np.array([(_ang_dist(pos, x) <= SRC_DENSE_DEG).sum() for x in pos])
+    c = _circ_centre(pos[_ang_dist(pos, pos[int(np.argmax(cnt))]) <= SRC_CENTRE_DEG])
+    in_a = _ang_dist(phase, c) <= 90.0
+    maj = np.zeros(len(sel), bool)
+    sec = np.zeros(len(sel), bool)
+    for name, m in (("A", in_a), ("B", ~in_a)):
+        if not m.any():
+            continue
+        mp = 1.0 if (pol[m] > 0).sum() >= (pol[m] < 0).sum() else -1.0
+        mm = m & (pol == mp)
+        maj |= mm
+        h = dict(half=name, pol=int(mp), n_major=int(mm.sum()), n_minor=int((m & (pol == -mp)).sum()), n_second=0,
+                 range=None)
+        if mm.any():
+            cc = _circ_centre(phase[mm])
+            off = (phase[mm] - cc + 180.0) % 360.0 - 180.0
+            lo, hi = float(off.min()), float(off.max())
+            o = (phase - cc + 180.0) % 360.0 - 180.0
+            s = m & (pol == -mp) & (o >= lo) & (o <= hi) & (lobe <= SRC_LOBE_MAX)
+            sec |= s
+            h.update(n_second=int(s.sum()), range=(float(np.mod(cc + lo, 360.0)), float(np.mod(cc + hi, 360.0))))
+        out["halves"].append(h)
+    out["majority"] = sel[maj].tolist()
+    out["second"] = sel[sec].tolist()
+    out["polarity"] = dict(zip(sel.tolist(), pol.tolist()))
+    return out
+
+
+def _fmt_range(r):
+    return "-" if r is None else "%.0f-%.0f" % r
+
+
 # ----------------------------------------------------------------------------
 # Figure
 # ----------------------------------------------------------------------------
@@ -553,15 +636,28 @@ def make_figure(path, name, d, res, ref):
     a = ax[1]
     if len(t) > 200:
         a.hist2d(phase, peak, bins=[180, 120], cmap="Greys", norm=LogNorm())
-    p = sel[peak[sel] > 0]
-    q = sel[peak[sel] < 0]
-    a.scatter(phase[p], peak[p], s=14, color="#d62728", label="+ve PD (%d)" % len(p))
-    a.scatter(phase[q], peak[q], s=14, color="#1f77b4", label="-ve PD (%d)" % len(q))
+    src = res.get("src") or {}
+    wp = src.get("polarity") or {}
+    pol = np.array([wp.get(int(k), np.sign(peak[k])) for k in sel]) if len(sel) else np.zeros(0)
+    p = sel[pol > 0]
+    q = sel[pol < 0]
+    a.scatter(phase[p], peak[p], s=14, color="#d62728", label="positive waveform (%d)" % len(p))
+    a.scatter(phase[q], peak[q], s=14, color="#1f77b4", label="negative waveform (%d)" % len(q))
+    sec = np.array(src.get("second", []), int)
+    if len(sec):
+        a.scatter(phase[sec], peak[sec], s=60, facecolors="none", edgecolors="k", lw=1.2, zorder=5,
+                  label="2nd source (%d)" % len(sec))
+    for h in src.get("halves", []):
+        if h["range"] is None:
+            continue
+        s0, s1 = h["range"]
+        for x0, x1 in ([(s0, s1)] if s1 >= s0 else [(s0, 360), (0, s1)]):
+            a.axvspan(x0, x1, color="#d62728" if h["pol"] > 0 else "#1f77b4", alpha=.07)
     a.set_xlim(0, 360)
     a.set_xticks(range(0, 361, 45))
     a.set_xlabel("phase [deg] (as recorded)")
     a.set_ylabel("peak [mV]")
-    a.set_title("%s PRPD of the PD (phase as recorded)" % name, fontsize=9)
+    a.set_title("%s PRPD of the PD (phase as recorded; colour = waveform polarity)" % name, fontsize=9)
     if a.get_legend_handles_labels()[1]:
         a.legend(fontsize=7)
     a = ax[2]
@@ -593,7 +689,8 @@ def make_figure(path, name, d, res, ref):
 # (gis_B1_waveform = B1_083, LN75MVA TF1/TF2, TampsAve10 TF4). Extra ones can be added.
 
 
-LOG_FIELDS = ["processed_at", "file", "references", "pulses", "status", "phase_mode", "extracted", "extracted_pos", "extracted_neg", "pd_by_spike_pair", "pd_by_reference_match",
+LOG_FIELDS = ["processed_at", "file", "references", "pulses", "status", "phase_mode", "extracted",
+              "majority", "second_source", "clusters", "extracted_pos", "extracted_neg", "pd_by_spike_pair", "pd_by_reference_match",
               "pos_cluster_deg", "neg_cluster_deg", "second_spike_delay_us",
               "sync_field", "notes"]
 
@@ -633,7 +730,20 @@ def process_file(src, out_dir, ref_paths, make_fig=True):
     for tag in ("_positive_pair.pd2", "_negative_pair.pd2", "_opposite_polarity.pd2"):
         p = os.path.join(out_dir, name + tag)
         if os.path.exists(p):
-            os.remove(p)       # written by an earlier version for the same file; ver. 10 makes none
+            os.remove(p)       # written by an earlier version for the same file; ver. 11 makes none
+    src = dict(majority=[], second=[], halves=[])
+    try:
+        src = second_source(res, d["w"])
+    except Exception as err:   # must not stop the extraction
+        res["notes"].append("second-source search failed (%s)" % err)
+    res["src"] = src
+    for key, tag in (("majority", "_PD_majority.pd2"), ("second", "_PD_2ndSource.pd2")):
+        p = os.path.join(out_dir, name + tag)
+        if src[key]:
+            write_pd2(p, d, np.array(sorted(src[key])), res["phase"], None)
+            written.append(p)
+        elif os.path.exists(p):
+            os.remove(p)       # left over from an earlier run of the same file
     if make_fig:
         try:
             make_figure(os.path.join(out_dir, name + "_analysis.png"), name, d, res, ref)
@@ -649,7 +759,26 @@ def process_file(src, out_dir, ref_paths, make_fig=True):
                pos_cluster_deg=fmt(res["cl_pos"], 0), neg_cluster_deg=fmt(res["cl_neg"], 0),
                second_spike_delay_us=fmt(res["sec_delay_us"], 2), pd_by_spike_pair=res["n_spike_pair"],
                pd_by_reference_match=res["n_reference"],
+               majority=len(src["majority"]), second_source=len(src["second"]),
+               clusters=" ".join("%s:%s%s" % (h["half"], "+" if h["pol"] > 0 else "-", _fmt_range(h["range"]))
+                                 for h in src["halves"]),
                notes="; ".join(res["notes"]))
+    if src["halves"]:
+        n_pd = len(res["sel"])
+        lines = []
+        for h in src["halves"]:
+            lines.append("cluster %s %s deg: majority %s %d, other polarity %d, of which 2nd source %d" % (
+                h["half"], _fmt_range(h["range"]), "positive" if h["pol"] > 0 else "negative", h["n_major"],
+                h["n_minor"], h["n_second"]))
+        lines.append("PD_majority %d of %d PD -> %s_PD_majority.pd2" % (len(src["majority"]), n_pd, name))
+        if src["second"]:
+            pol = src["polarity"]
+            lines.append("PD_2ndSource %d PD -> %s_PD_2ndSource.pd2 (PD %s)" % (
+                len(src["second"]), name, " ".join("%d" % (res["sel"].tolist().index(k) + 1) for k in
+                                                   sorted(src["second"])[:40]) + (" ..." if len(src["second"]) > 40 else "")))
+        else:
+            lines.append("PD_2ndSource: none - no opposite-polarity waveforms inside the clusters")
+        row["_src"] = lines
     return row
 
 
@@ -769,6 +898,8 @@ def scan(watch, out_dir, ref_path, state, pending, make_fig, settle_s):
                 log.info("  %s: %s pulses, PD found %s (+%s / -%s), %s", e, row.get("pulses"),
                          row.get("extracted", 0), row.get("extracted_pos", 0), row.get("extracted_neg", 0),
                          row.get("phase_mode", ""))
+                for line in row.get("_src", []):
+                    log.info("  %s: %s", e, line)
         except PD2Error as err:
             if "still copying" in str(err):
                 pending[e] = (sig, now)
@@ -802,7 +933,7 @@ def scan(watch, out_dir, ref_path, state, pending, make_fig, settle_s):
 # ----------------------------------------------------------------------------
 # Application: folders, settings, watcher thread
 # ----------------------------------------------------------------------------
-APP_NAME = "火眼金睛 ver. 10"
+APP_NAME = "火眼金睛 ver. 11"
 FROZEN = getattr(sys, "frozen", False)
 
 
@@ -1200,6 +1331,8 @@ def gui(selftest=False):
     add_line("%s ready. Choose the folders and press Start watching." % APP_NAME)
     add_line("Detection only: the PD pulses are extracted with every phase exactly as recorded "
              "(no frequency, sync or phase correction).")
+    add_line("Each file also gives <name>_PD_majority.pd2 (majority waveform polarity of each cluster) and, when "
+             "found, <name>_PD_2ndSource.pd2 (opposite-polarity waveforms inside a cluster: another PD source).")
     add_line("Files from incoming folder 1 go to output folder 1, files from incoming folder 2 to output folder 2. "
              "Log lines are marked [1] or [2].")
     add_line("New .pd2 files are processed once they have finished copying. "

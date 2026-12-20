@@ -26,11 +26,11 @@ jobs:
           $p = Start-Process -FilePath "dist\火眼金睛.exe" -ArgumentList "--watch","tests","--out","selfcheck_out","--once" -Wait -PassThru
           Get-Content selfcheck_out\rectifier.log
           if ($p.ExitCode -ne 0) { throw "火眼金睛.exe exited with code $($p.ExitCode)" }
-          foreach ($f in "B1_086_PD_extracted.pd2","B1_086_analysis.png","rectifier_log.csv") {
+          foreach ($f in "B1_086_PD_extracted.pd2","B1_086_PD_majority.pd2","B1_086_analysis.png","rectifier_log.csv") {
             if (-not (Test-Path "selfcheck_out\$f")) { throw "self-check failed: $f was not written" }
           }
           foreach ($f in "B1_086_positive_pair.pd2","B1_086_negative_pair.pd2","B1_086_sync_corrected.pd2") {
-            if (Test-Path "selfcheck_out\$f") { throw "self-check failed: ver. 10 should not write $f" }
+            if (Test-Path "selfcheck_out\$f") { throw "self-check failed: ver. 11 should not write $f" }
           }
           Write-Host "Self-check passed"
 
@@ -80,5 +80,5 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: HuoYanJinJing-ver10-windows
+          name: HuoYanJinJing-ver11-windows
           path: release
