@@ -30,7 +30,7 @@ jobs:
             if (-not (Test-Path "selfcheck_out\$f")) { throw "self-check failed: $f was not written" }
           }
           foreach ($f in "B1_086_positive_pair.pd2","B1_086_negative_pair.pd2","B1_086_sync_corrected.pd2") {
-            if (Test-Path "selfcheck_out\$f") { throw "self-check failed: ver. 11 should not write $f" }
+            if (Test-Path "selfcheck_out\$f") { throw "self-check failed: ver. 12 should not write $f" }
           }
           Write-Host "Self-check passed"
 
@@ -80,5 +80,5 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: HuoYanJinJing-ver11-windows
+          name: HuoYanJinJing-ver12-windows
           path: release

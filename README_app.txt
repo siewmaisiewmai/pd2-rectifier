@@ -1,10 +1,10 @@
-火眼金睛 (Huo Yan Jin Jing) ver. 11 - Windows application
+火眼金睛 (Huo Yan Jin Jing) ver. 12 - Windows application
 ===========================================================
 "Fiery eyes, golden pupils": Sun Wukong's true sight, which sees through every
 disguise. This program does the same for partial discharge - it picks the true PD
 out of the noise.
 
-VER. 11: DETECTION AND SECOND-SOURCE SEARCH. It extracts the PD pulses and leaves every phase
+VER. 12: DETECTION AND SECOND-SOURCE SEARCH. It extracts the PD pulses and leaves every phase
 exactly as recorded - no frequency reconstruction (Ti), no sync-lock check, no
 phase rebuild and no phase shift. The sync-frequency field is not changed.
 
@@ -42,9 +42,13 @@ OUTPUT (per input file)
   rectifier.log               running log, including any errors
 
 MAJORITY AND SECOND SOURCE
-  - The polarity of a PD is that of its WAVEFORM: the sign of its first sharp
-    spike at the trigger. The PRPD amplitude is not used, because it can show a
-    positive pulse as negative (and the other way round).
+  - The polarity of a PD is that of its WAVEFORM: the direction of its FIRST
+    excursion at the trigger (0.95-1.06 us), measured from the level just before
+    the spike (0.85-0.95 us). A slow wave or earlier pulse under the trace
+    therefore does not matter, and a sharp spike followed by a deeper swing of
+    the other sign keeps the polarity of the spike. The PRPD amplitude is not
+    used, because it can show a positive pulse as negative (and the other way
+    round).
   - The cycle is split into two halves 180 deg apart; half A is centred on the
     densest positive waveforms. In each half the more common waveform polarity
     is the majority. PD reverse polarity 180 deg apart, so this is normally
@@ -52,7 +56,7 @@ MAJORITY AND SECOND SOURCE
   - A cluster runs from the first to the last majority PD of its half.
   - PD_majority:  the majority-polarity PD of both clusters.
   - PD_2ndSource: PD of the other polarity inside a cluster whose first spike is
-    clear (the opposite lobe next to it at most 2/3 of its size). Two polarities
+    clear (the opposite lobe after it at most 2/3 of its size). Two polarities
     cannot share one phase cluster, so these point to a second PD source.
   - Other-polarity PD outside the clusters, or with an unclear first spike, are
     kept only in PD_extracted. The log gives the counts per cluster and the PD

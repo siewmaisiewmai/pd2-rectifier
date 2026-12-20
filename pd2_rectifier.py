@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-火眼金睛 (Huo Yan Jin Jing) ver. 11 - detection and second-source search. Watches folders for Techimp .pd2
+火眼金睛 (Huo Yan Jin Jing) ver. 12 - detection and second-source search. Watches folders for Techimp .pd2
 files and extracts the PD pulses. The phase is NOT touched: no frequency
 reconstruction, no sync-lock check, no phase rebuild, no phase shift.
 
@@ -22,15 +22,17 @@ For every new .pd2 file that lands in the watch folder, the programme:
         <name>_analysis.png         diagnostic figure (if matplotlib is installed)
      and appends one line per file to rectifier_log.csv.
   3. Majority and second source. The polarity of a PD is that of its WAVEFORM:
-     the sign of its first sharp spike (around the trigger) - not the PRPD
-     amplitude, which can show a positive pulse as negative. The cycle is split
+     the direction of its FIRST excursion at the trigger, measured from the level
+     just before the spike (so a slow wave under the trace does not matter) - not
+     the largest lobe, and not the PRPD amplitude, which can show a positive
+     pulse as negative. The cycle is split
      into two halves 180 deg apart, half A centred on the densest positive
      waveforms. In each half the more common waveform polarity is the majority
      (PD reverse polarity 180 deg apart, so usually + in A and - in B); its
      cluster runs from the first to the last majority PD of that half.
        PD_majority  = the majority-polarity PD of both halves
        PD_2ndSource = PD of the other polarity lying inside a majority cluster,
-                      with a clear first spike (the opposite lobe next to it at
+                      with a clear first spike (the opposite lobe after it at
                       most 2/3 of its size). Two polarities cannot share one phase
                       cluster, so these point to another PD source.
      Minority-polarity PD outside the clusters, or with an unclear first spike,
@@ -107,7 +109,7 @@ FULL_NCC_MIN = 0.70             # ... correlation >= 0.70 (upright or inverted)
 HP_SAMPLES = 15                 # high-pass: remove a 150 ns moving average
 NOISE_WINDOW = (5, 85)          # pre-trigger samples used for the noise level
 MIN_PD_FOR_TI = 4               # minimum PD pulses to try Ti
-METHOD_TAG = "|v11"              # stored with processed files; older results are redone
+METHOD_TAG = "|v12"              # stored with processed files; older results are redone
 TI_MAX_SD_HZ = 0.01         # Ti accepted if bootstrap sd <= this (when a lock exists)
 SEARCH_HALF_BAND_HZ = 0.5   # Ti search band around the instrument's own frequency
 JUMP_DEG = 12.0             # phase step between consecutive pulses = sync disturbance
@@ -553,7 +555,10 @@ def detect_only(d, ref):
     return res
 
 
-SRC_LOBE_MAX = 0.67     # 2nd source: opposite lobe next to the first spike at most 2/3 of it
+SRC_LOBE_MAX = 0.67     # 2nd source: opposite lobe after the first spike at most 2/3 of it
+POL_BASE_FROM, POL_BASE_TO = 85, 96   # zero line: level just before the spike (0.85-0.95 us)
+POL_WIN_FROM, POL_WIN_TO = 95, 107    # first spike searched in 0.95-1.06 us
+POL_FIRST_SHARE = 0.5                 # first sample reaching half the largest excursion sets the polarity
 SRC_DENSE_DEG = 20.0    # neighbourhood for finding the densest positive waveforms
 SRC_CENTRE_DEG = 45.0   # positive PD this close to the densest point set the centre of half A
 
@@ -567,14 +572,24 @@ def _circ_centre(x):
 
 
 def waveform_polarity(w):
-    """Sign of each pulse's first sharp spike (samples 95-105, baseline removed) and the size of
-    the opposite lobe next to it as a fraction of the spike."""
-    x = w.astype(float) - np.median(w[:, 5:85], 1, keepdims=True)
-    f = x[:, 95:106]
-    i = np.arange(len(w))
-    fs = f[i, np.argmax(np.abs(f), 1)]
-    opp = np.maximum((-np.sign(fs)[:, None] * f).max(1), 0.0)
-    return np.sign(fs), opp / np.maximum(np.abs(fs), 1e-12)
+    """Polarity of each pulse's FIRST excursion at the trigger, and the opposite lobe after it.
+
+    The zero line is the level just before the spike (median of 0.85-0.95 us), so a slow wave or an
+    earlier pulse under the trace does not tilt it. In 0.95-1.06 us the first sample that reaches half
+    of the largest excursion gives the polarity - the first spike, not the largest lobe (a sharp
+    spike followed by a deeper swing of the other sign keeps the spike's polarity).
+    Returns (sign, opposite lobe after the first spike as a fraction of it)."""
+    x = w.astype(float)
+    base = np.median(x[:, POL_BASE_FROM:POL_BASE_TO], 1, keepdims=True)
+    f = x[:, POL_WIN_FROM:POL_WIN_TO] - base
+    a = np.abs(f)
+    first = np.argmax(a >= POL_FIRST_SHARE * a.max(1, keepdims=True), 1)
+    r = np.arange(len(w))
+    sgn = np.sign(f[r, first])
+    later = np.arange(f.shape[1])[None, :] >= first[:, None]
+    peak = np.where(later, f * sgn[:, None], -np.inf).max(1)          # height of that first excursion
+    opp = np.maximum(np.where(later, -f * sgn[:, None], 0.0).max(1), 0.0)
+    return sgn, opp / np.maximum(peak, 1e-12)
 
 
 def second_source(res, w):
@@ -933,7 +948,7 @@ def scan(watch, out_dir, ref_path, state, pending, make_fig, settle_s):
 # ----------------------------------------------------------------------------
 # Application: folders, settings, watcher thread
 # ----------------------------------------------------------------------------
-APP_NAME = "火眼金睛 ver. 11"
+APP_NAME = "火眼金睛 ver. 12"
 FROZEN = getattr(sys, "frozen", False)
 
 
