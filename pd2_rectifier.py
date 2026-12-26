@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-火眼金睛 (Huo Yan Jin Jing) ver. 13 - detection and second-source search. Watches folders for Techimp .pd2
+火眼金睛 (Huo Yan Jin Jing) ver. 14 - detection and second-source search. Watches folders for Techimp .pd2
 files and extracts the PD pulses. The phase is NOT touched: no frequency
 reconstruction, no sync-lock check, no phase rebuild, no phase shift.
 
@@ -109,7 +109,7 @@ FULL_NCC_MIN = 0.70             # ... correlation >= 0.70 (upright or inverted)
 HP_SAMPLES = 15                 # high-pass: remove a 150 ns moving average
 NOISE_WINDOW = (5, 85)          # pre-trigger samples used for the noise level
 MIN_PD_FOR_TI = 4               # minimum PD pulses to try Ti
-METHOD_TAG = "|v13"              # stored with processed files; older results are redone
+METHOD_TAG = "|v14"              # stored with processed files; older results are redone
 TI_MAX_SD_HZ = 0.01         # Ti accepted if bootstrap sd <= this (when a lock exists)
 SEARCH_HALF_BAND_HZ = 0.5   # Ti search band around the instrument's own frequency
 JUMP_DEG = 12.0             # phase step between consecutive pulses = sync disturbance
@@ -559,7 +559,9 @@ SRC_LOBE_MAX = 0.67     # 2nd source: opposite lobe after the first spike at mos
 POL_BASE_FROM, POL_BASE_TO = 75, 88   # zero line: level just before the spike (0.75-0.87 us)
 POL_WIN_FROM, POL_WIN_TO = 88, 107    # first spike searched in 0.88-1.06 us (a pulse can start up to
                                       # ~0.1 us before the trigger at 1.0 us)
-POL_FIRST_SHARE = 0.5                 # first sample reaching half the largest excursion sets the polarity
+POL_FIRST_SHARE = 0.5                 # first sample reaching half the largest excursion sets the polarity,
+POL_NOISE_K = 4.0                     # ... and standing out of the background: at least 4 x its noise
+POL_NOISE_FROM, POL_NOISE_TO = 20, 88 # background noise (robust sd) measured in 0.2-0.87 us
 SRC_DENSE_DEG = 20.0    # neighbourhood for finding the densest positive waveforms
 SRC_CENTRE_DEG = 45.0   # positive PD this close to the densest point set the centre of half A
 
@@ -578,13 +580,20 @@ def waveform_polarity(w):
     The zero line is the level just before the spike (median of 0.75-0.87 us), so a slow wave or an
     earlier pulse under the trace does not tilt it. In 0.88-1.06 us the first sample that reaches half
     of the largest excursion gives the polarity - the first spike, not the largest lobe (a sharp
-    spike followed by a deeper swing of the other sign keeps the spike's polarity).
+    spike followed by a deeper swing of the other sign keeps the spike's polarity). That sample must
+    also stand out of the background noise (POL_NOISE_K x its robust sd), so a ripple of a noisy
+    background just before the spike is not taken for it; if nothing does, the largest excursion
+    decides.
     Returns (sign, opposite lobe after the first spike as a fraction of it)."""
     x = w.astype(float)
     base = np.median(x[:, POL_BASE_FROM:POL_BASE_TO], 1, keepdims=True)
     f = x[:, POL_WIN_FROM:POL_WIN_TO] - base
     a = np.abs(f)
-    first = np.argmax(a >= POL_FIRST_SHARE * a.max(1, keepdims=True), 1)
+    am = a.max(1)
+    pre = x[:, POL_NOISE_FROM:POL_NOISE_TO]
+    noise = 1.4826 * np.median(np.abs(pre - np.median(pre, 1, keepdims=True)), 1)
+    thr = np.minimum(np.maximum(POL_FIRST_SHARE * am, POL_NOISE_K * noise), am)
+    first = np.argmax(a >= thr[:, None], 1)
     r = np.arange(len(w))
     sgn = np.sign(f[r, first])
     later = np.arange(f.shape[1])[None, :] >= first[:, None]
@@ -949,7 +958,7 @@ def scan(watch, out_dir, ref_path, state, pending, make_fig, settle_s):
 # ----------------------------------------------------------------------------
 # Application: folders, settings, watcher thread
 # ----------------------------------------------------------------------------
-APP_NAME = "火眼金睛 ver. 13"
+APP_NAME = "火眼金睛 ver. 14"
 FROZEN = getattr(sys, "frozen", False)
 
 
